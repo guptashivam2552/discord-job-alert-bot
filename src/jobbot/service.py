@@ -54,7 +54,11 @@ class JobService:
         return self._by_name.get(name)
 
     async def _fetch(self, source: JobSource, query: SearchQuery, window: timedelta) -> list[Job]:
-        key = (source.name, query.cache_key, int(window.total_seconds() // 900))
+        search = query.cache_key
+        if source.uses_companies and query.companies:
+            # Only sources that search by company need the company list in the cache key.
+            search += "|companies=" + ",".join(query.companies).casefold()
+        key = (source.name, search, int(window.total_seconds() // 900))
         async with self._locks[key]:
             cached = self._cache.get(key)
             if cached and cached[0] > time.monotonic():
@@ -139,10 +143,19 @@ class JobService:
         return result
 
     async def enrich(
-        self, jobs: list[Job], query: SearchQuery, *, budget: int, now: datetime | None = None
+        self,
+        jobs: list[Job],
+        query: SearchQuery,
+        *,
+        budget: int,
+        now: datetime | None = None,
+        memo: dict[str, Job | None] | None = None,
     ) -> EnrichResult:
         """Fetch the extra detail some sources need (e.g. Instahyre's experience range),
-        then re-apply the filters. At most `budget` detail requests are made."""
+        then re-apply the filters. At most `budget` detail requests are made.
+
+        `memo` (one per hourly run, shared by all watches) keeps detail results by job uid, so a
+        job is read at most once per run. A memo hit costs no budget. Matching is always re-applied."""
         now = now or utcnow()
         out = EnrichResult()
         used = 0
@@ -150,6 +163,13 @@ class JobService:
         for job in jobs:
             if not job.needs_detail:
                 out.accepted.append(job)
+                continue
+            if memo is not None and job.uid in memo:
+                known = memo[job.uid]
+                if known is None or known.needs_detail or not matches(known, query, now=now):
+                    out.rejected.append(job)
+                else:
+                    out.accepted.append(known)
                 continue
             source = self._by_name.get(job.source)
             if source is None or stop or used >= budget:
@@ -176,6 +196,8 @@ class JobService:
                 else:
                     out.rejected.append(job)
                 continue
+            if memo is not None:
+                memo[job.uid] = enriched
             if enriched is None or enriched.needs_detail or not matches(enriched, query, now=now):
                 out.rejected.append(job)
             else:

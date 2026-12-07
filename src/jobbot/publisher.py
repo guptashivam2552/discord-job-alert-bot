@@ -11,6 +11,23 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 
+def ping_for(watch: Watch) -> tuple[str, discord.AllowedMentions]:
+    """The mention text for the first message, and the only mentions Discord may notify.
+
+    A watch can ping a role and/or a user. Nothing else (never @everyone) is allowed to notify."""
+    parts: list[str] = []
+    if watch.notify_role_id:
+        parts.append(f"<@&{watch.notify_role_id}>")
+    if watch.notify_user_id:
+        parts.append(f"<@{watch.notify_user_id}>")
+    mentions = discord.AllowedMentions(
+        everyone=False,
+        roles=[discord.Object(id=watch.notify_role_id)] if watch.notify_role_id else False,
+        users=[discord.Object(id=watch.notify_user_id)] if watch.notify_user_id else False,
+    )
+    return (" ".join(parts) + " " if parts else ""), mentions
+
+
 class DiscordPublisher:
     """Sends hourly results to the channel a watch belongs to."""
 
@@ -40,14 +57,13 @@ class DiscordPublisher:
         if channel is None:
             return False
 
-        ping = f"<@&{watch.notify_role_id}> " if watch.notify_role_id else ""
+        ping, mentions = ping_for(watch)
         noun = "job" if len(jobs) == 1 else "jobs"
-        header = f"{ping}**{len(jobs)} new {noun}** for `{watch.query.describe()}` (watch #{watch.id})"
-        mentions = discord.AllowedMentions(
-            everyone=False,
-            users=False,
-            roles=[discord.Object(id=watch.notify_role_id)] if watch.notify_role_id else False,
-        )
+        if watch.is_company_watch:
+            names = ", ".join(watch.companies)[:200]
+            header = f"{ping}**{len(jobs)} new {noun}** at {names} (company watch #{watch.id})"
+        else:
+            header = f"{ping}**{len(jobs)} new {noun}** for `{watch.query.describe()}` (watch #{watch.id})"
         embeds = [job_embed(j) for j in jobs]
         try:
             for index, group in enumerate(chunk_embeds(embeds)):

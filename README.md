@@ -13,6 +13,7 @@ a Postgres connection string, and (optionally) a Brevo key for e-mail.
 - [How a job is matched](#how-a-job-is-matched)
 - [Commands](#commands)
 - [E-mail alerts](#e-mail-alerts)
+- [Company watchlist](#company-watchlist)
 - [Database](#database-prisma-postgres-free-plan-friendly)
 - [Setup](#setup)
 - [Deploying](#deploying)
@@ -34,6 +35,8 @@ a Postgres connection string, and (optionally) a Brevo key for e-mail.
   reposts jobs that were already posted.
 - **E-mail copies.** A watch can e-mail the same hourly jobs to up to 10 addresses, all new jobs in
   one e-mail with a link per job.
+- **Company watchlist.** `/companywatch add` follows specific companies (e.g. Google, Stripe). Each
+  company watch has its own filters and sends only the matching jobs, by e-mail, Discord, or both.
 - **Nine sources**, mixing job boards, remote feeds and company career boards.
 - **Survives restarts.** Watches and "already posted" memory live in Postgres.
 - **Polite and cheap.** Rate-limited, cached, and built around a free Postgres plan.
@@ -153,6 +156,9 @@ badge, how long ago it was posted, and the source.
 | `/watch edit` | Manage Channels | Change any option of an alert; only the options you fill in change |
 | `/watch list` | anyone | Show this channel's alerts (e-mail addresses are never shown, only how many) |
 | `/watch pause`, `/watch resume`, `/watch remove` | Manage Channels | Manage an alert by its number |
+| `/companywatch add` | Manage Server | Watch named companies (by e-mail, Discord, or both) |
+| `/companywatch edit`, `/companywatch list` | Manage Server (`list`: anyone) | Change or show company watches |
+| `/companywatch pause`, `/companywatch resume`, `/companywatch remove` | Manage Server | Manage a company watch by its number |
 | `/jobs` | anyone | Search now. With no `role`, uses this channel's watches |
 | `/botstatus` | Manage Server | Source health and database statements used |
 
@@ -195,7 +201,7 @@ include_undated:True`
 ### Limits
 
 10 watches per channel, 50 per server, 5 job titles and 4 locations per watch, 10 e-mail
-addresses per watch.
+addresses per watch. Company watches: 10 per server, 8 companies per watch.
 
 ## E-mail alerts
 
@@ -241,6 +247,72 @@ BREVO_SENDER_NAME=Job Alerts
 A Gmail address can be verified as a sender, but mail from it may be filtered to spam; an address
 on your own domain, authenticated in Brevo, is much more reliable. Without the key and sender the
 bot works as before and simply does not send e-mail (the `/watch` replies say so).
+
+## Company watchlist
+
+A company watch follows a list of companies instead of a search. It uses the same hourly fetch as
+every other watch, keeps only jobs from those companies, and delivers them your way.
+
+```
+/companywatch add companies:Google, Stripe emails:me@example.com
+/companywatch add companies:Razorpay delivery:discord notify_role:@Recruiting
+/companywatch add companies:Google, Meta delivery:both emails:me@example.com notify_user:@Subhadip
+/companywatch edit watch_id:4 companies:Google, Stripe, Atlassian
+/companywatch list
+```
+
+**Delivery** (`delivery`, default `email`):
+
+| Choice | What happens |
+| --- | --- |
+| `email` (default) | Matching jobs go to the watch's addresses. Discord is not used. |
+| `discord` | Matching jobs are posted to the channel where the watch was created. |
+| `both` | Both of the above. Discord and e-mail are each sent once. |
+
+- **Nothing is sent when nothing matches.** No e-mail and no Discord message for an hour with no
+  matching jobs.
+- **Mentions** (`notify_role`, `notify_user`) are used only with Discord delivery. For e-mail-only
+  watches they are ignored; the bot says so when you set them.
+- **Each company watch has its own filters**: `role`, `yoe_min`, `yoe_max`, `location` and
+  `workplace`, the same options as `/watch add`. The defaults are `software engineer`, any years,
+  `India`, any work type.
+- **Needs Manage Server.** Creating, editing, pausing and removing company watches requires the
+  Manage Server permission, because they can e-mail people outside the server.
+
+### How a company watch matches
+
+- **Company name.** Whole words, case-insensitive, legal suffixes ignored. `Google` matches
+  `Google`, `Google India Pvt. Ltd.` and `Google Cloud`. It does not match `Metadata`.
+- **Everything else** is the same as a normal watch: title, experience, location and work type
+  (see [How a job is matched](#how-a-job-is-matched)).
+- **Up to 8 companies** per watch, separated by commas. `companies` **replaces** the whole list on
+  `/companywatch edit`.
+
+### Computed once
+
+A company watch does not run its own search. Its jobs come from the same hourly collection as the
+other watches, and each job's detail page is read at most once per run however many watches
+match it. Watches that share the same search share one collection. Each company watch keeps its
+own "already sent" memory, so one watch never hides jobs from another.
+
+LinkedIn is the exception. Its public search has no company filter, so the bot searches LinkedIn
+by company name: a company watch that includes LinkedIn runs **one LinkedIn search per company**
+each hour (at most 8 per watch). That is the extra load a company watch adds.
+
+### Delivery never blocks Discord
+
+The e-mail is sent in the background, after the Discord step, exactly as for normal watches. A
+failed Discord post means nothing is marked and no e-mail goes out, and both are retried next hour.
+A failed e-mail is logged and does not stop Discord or the next watch.
+
+### Limits and notes
+
+- An **e-mail-only** company watch waits (without losing jobs) when e-mail is not configured in the
+  bot, and the `/companywatch` reply tells you so.
+- A company watch posts to the channel it was created in, and skips jobs that channel has already
+  received from a normal watch.
+- Company watches do not appear in `/watch list`, and `/watch` commands refuse their numbers.
+- Brevo's daily allowance (300 e-mails on the free plan) applies to company e-mails too.
 
 ## Database (Prisma Postgres free plan friendly)
 

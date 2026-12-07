@@ -83,6 +83,24 @@ def parse_detail_html(html: str) -> tuple[float, float | None] | None:
     return parse_experience(" ".join(parts))
 
 
+MAX_COMPANY_REQUESTS = 8  # one search per watched company; matches MAX_COMPANIES_PER_WATCH
+
+
+def _company_param_sets(query: SearchQuery, base: dict[str, str]) -> list[dict[str, str]]:
+    """Company watches: one search per company, in the first location. The role, experience and
+    work-type filters are applied afterwards to whatever the company's jobs are."""
+    place = query.locations[0]
+    sets: list[dict[str, str]] = []
+    for company in query.companies[:MAX_COMPANY_REQUESTS]:
+        params = {**base, "keywords": company}
+        if place.lower() in {"india", "bharat"}:
+            params.update(location="India", geoId=INDIA_GEO_ID)
+        else:
+            params["location"] = place
+        sets.append(params)
+    return sets
+
+
 def build_param_sets(query: SearchQuery, window: timedelta) -> list[dict[str, str]]:
     """One request per (role, place). The hour window goes to LinkedIn as f_TPR=r<seconds>.
 
@@ -91,6 +109,8 @@ def build_param_sets(query: SearchQuery, window: timedelta) -> list[dict[str, st
     request with "remote" as a keyword; the result cards that do not say remote are filtered out later."""
     seconds = max(3600, int(math.ceil(window.total_seconds() / 300.0) * 300))
     base = {"f_TPR": f"r{seconds}", "start": "0"}
+    if query.companies:
+        return _company_param_sets(query, base)
     sets: list[dict[str, str]] = []
     modes = set(query.workplaces)
     in_place = [m for m in (ONSITE, HYBRID) if m in modes]
@@ -121,6 +141,7 @@ class LinkedInSource(JobSource):
     name = "linkedin"
     label = "LinkedIn"
     needs_enrich = True
+    uses_companies = True
 
     def __init__(self, http: HttpClient) -> None:
         self.http = http

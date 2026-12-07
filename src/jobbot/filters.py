@@ -255,7 +255,12 @@ def parse_locations(text: str) -> tuple[list[str], bool]:
 
 
 def build_query(
-    role: str, yoe_min: float, yoe_max: float, location: str, workplace: str
+    role: str,
+    yoe_min: float,
+    yoe_max: float,
+    location: str,
+    workplace: str,
+    companies: tuple[str, ...] = (),
 ) -> SearchQuery:
     places, remote_word = parse_locations(location)
     modes = set(parse_workplaces(workplace))
@@ -270,6 +275,7 @@ def build_query(
         yoe_max=high,
         locations=tuple(places) if places else ("India",),
         workplaces=tuple(m for m in ALL_MODES if m in modes),
+        companies=tuple(companies),
     )
 
 

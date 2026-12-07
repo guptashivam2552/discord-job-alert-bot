@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 import discord
 from discord import app_commands
 
+from .companies import MAX_COMPANIES_PER_WATCH, parse_companies
 from .emails import MAX_EMAILS_PER_WATCH, is_clear_request, parse_emails
 from .filters import build_query
 from .formatting import EMBEDS_PER_MESSAGE, chunk_embeds, job_embed
@@ -215,8 +216,11 @@ class WatchGroup(app_commands.Group):
     ) -> None:
         store = self.bot.store
         watch = store.get_watch(watch_id)
-        if watch is None or watch.guild_id != interaction.guild_id:
-            await interaction.response.send_message(f"No watch #{watch_id} in this server.", ephemeral=True)
+        if watch is None or watch.guild_id != interaction.guild_id or watch.is_company_watch:
+            await interaction.response.send_message(
+                f"No channel watch #{watch_id} in this server. Company watches are edited with `/companywatch edit`.",
+                ephemeral=True,
+            )
             return
         if notify_role is not None and clear_notify_role:
             await interaction.response.send_message(
@@ -308,8 +312,11 @@ class WatchGroup(app_commands.Group):
     ) -> None:
         store = self.bot.store
         watch = store.get_watch(watch_id)
-        if watch is None or watch.guild_id != interaction.guild_id:
-            await interaction.response.send_message(f"No watch #{watch_id} in this server.", ephemeral=True)
+        if watch is None or watch.guild_id != interaction.guild_id or watch.is_company_watch:
+            await interaction.response.send_message(
+                f"No channel watch #{watch_id} in this server. Company watches are managed with `/companywatch`.",
+                ephemeral=True,
+            )
             return
         await interaction.response.defer(ephemeral=True)
         try:
@@ -355,9 +362,352 @@ def _since_label(delta: timedelta) -> str:
     return f"{minutes}m"
 
 
+DeliveryChoice = Literal["email", "discord", "both"]
+DELIVERY_LABELS = {
+    "email": "e-mail only",
+    "discord": "Discord only",
+    "both": "Discord and e-mail",
+}
+MAX_COMPANY_WATCHES_PER_GUILD = 10
+COMPANIES_HELP = f"Companies, comma separated, e.g. 'Google, Stripe' (up to {MAX_COMPANIES_PER_WATCH})"
+DELIVERY_HELP = "email (default), discord, or both"
+
+
+def _companies_text(bad: list[str]) -> str:
+    shown = ", ".join(f"`{b[:60]}`" for b in bad[:5]) or "none"
+    return (
+        f"These company names were not accepted: {shown}. Use 2-80 characters each, separated by commas, "
+        f"at most {MAX_COMPANIES_PER_WATCH} companies."
+    )
+
+
+class CompanyWatchGroup(app_commands.Group):
+    def __init__(self, bot: "JobBot") -> None:
+        super().__init__(
+            name="companywatch",
+            description="Job alerts for specific companies, by e-mail and/or Discord",
+            guild_only=True,
+            default_permissions=discord.Permissions(manage_guild=True),
+        )
+        self.bot = bot
+
+    @app_commands.command(name="add", description="Watch specific companies for matching jobs every hour")
+    @app_commands.describe(
+        companies=COMPANIES_HELP,
+        delivery=DELIVERY_HELP,
+        emails="E-mail addresses, comma separated (up to 10). Needed for email or both",
+        notify_role="Discord role to ping (discord or both only)",
+        notify_user="Discord user to ping (discord or both only)",
+        role="Job title(s), comma separated (default: software engineer)",
+        yoe_min="Minimum years of experience",
+        yoe_max="Maximum years of experience",
+        location="e.g. 'India' or 'India or remote'",
+        workplace=WORKPLACE_HELP,
+    )
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def add(
+        self,
+        interaction: discord.Interaction,
+        companies: app_commands.Range[str, 2, 600],
+        delivery: DeliveryChoice = "email",
+        emails: Optional[app_commands.Range[str, 1, 1000]] = None,
+        notify_role: Optional[discord.Role] = None,
+        notify_user: Optional[discord.User] = None,
+        role: app_commands.Range[str, 2, 200] = "software engineer",
+        yoe_min: app_commands.Range[int, 0, 40] = 0,
+        yoe_max: app_commands.Range[int, 0, 50] = 50,
+        location: app_commands.Range[str, 2, 100] = "India",
+        workplace: Workplace = "any",
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        store = self.bot.store
+        names, bad_names = parse_companies(companies)
+        if bad_names or not names:
+            await interaction.followup.send(_companies_text(bad_names), ephemeral=True)
+            return
+        if yoe_min > yoe_max:
+            await interaction.followup.send("`yoe_min` cannot be greater than `yoe_max`.", ephemeral=True)
+            return
+        query = build_query(role, yoe_min, yoe_max, location, workplace)
+        if not query.roles:
+            await interaction.followup.send("Please give at least one job title.", ephemeral=True)
+            return
+        email_list: list[str] = []
+        if emails and not is_clear_request(emails):
+            email_list, bad_emails = parse_emails(emails)
+            if bad_emails:
+                await interaction.followup.send(_bad_emails_text(bad_emails), ephemeral=True)
+                return
+        if delivery in ("email", "both") and not email_list:
+            await interaction.followup.send(
+                "Add at least one e-mail address for e-mail delivery, or choose `discord`.", ephemeral=True
+            )
+            return
+        if store.company_count(interaction.guild_id) >= MAX_COMPANY_WATCHES_PER_GUILD:
+            await interaction.followup.send(
+                f"This server already has {MAX_COMPANY_WATCHES_PER_GUILD} company watches. "
+                "Remove one with `/companywatch remove`.",
+                ephemeral=True,
+            )
+            return
+
+        warnings: list[str] = []
+        if delivery == "email" and (notify_role or notify_user):
+            warnings.append("Mentions are only used with Discord delivery, so nobody will be pinged.")
+        if delivery in ("discord", "both"):
+            channel = interaction.channel
+            me = interaction.guild.me if interaction.guild else None
+            if channel is not None and me is not None:
+                perms = channel.permissions_for(me)
+                if not (perms.send_messages and perms.embed_links):
+                    await interaction.followup.send(
+                        "I need the **Send Messages** and **Embed Links** permissions in this channel "
+                        "before I can post company jobs here.",
+                        ephemeral=True,
+                    )
+                    return
+                if notify_role and not (notify_role.mentionable or perms.mention_everyone):
+                    warnings.append(
+                        f"{notify_role.mention} is not mentionable and I do not have **Mention Everyone**, "
+                        "so it will not be pinged."
+                    )
+        if delivery in ("email", "both") and self.bot.emailer is None:
+            warnings.append("E-mail sending is not set up on this bot yet, so nothing is e-mailed until it is.")
+
+        try:
+            watch = await store.add_watch(
+                guild_id=interaction.guild_id,
+                channel_id=interaction.channel_id,
+                role=role.strip(),
+                yoe_min=yoe_min,
+                yoe_max=yoe_max,
+                location=location.strip(),
+                workplace=workplace,
+                notify_role_id=notify_role.id if notify_role else None,
+                created_by=interaction.user.id,
+                emails=email_list,
+                companies=names,
+                delivery=delivery,
+                notify_user_id=notify_user.id if notify_user else None,
+            )
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        text = (
+            f"Company watch **#{watch.id}** saved for {', '.join(names)}.\n"
+            f"Search: `{watch.query.describe()}`\n"
+            f"Delivery: {DELIVERY_LABELS[delivery]}. Matching jobs are checked every hour; "
+            "nothing is sent when there are none."
+        )
+        if watch.delivers_by_email:
+            text += "\n" + _emails_note(self.bot, len(watch.emails))
+        if warnings:
+            text += "\n" + "\n".join(warnings)
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @app_commands.command(name="list", description="Show this server's company watches")
+    async def list_watches(self, interaction: discord.Interaction) -> None:
+        watches = self.bot.store.company_watches(interaction.guild_id or 0)
+        if not watches:
+            await interaction.response.send_message(
+                "No company watches here yet. Add one with `/companywatch add`.", ephemeral=True
+            )
+            return
+        lines = []
+        for w in watches:
+            parts = [
+                f"**#{w.id}** {', '.join(w.companies)}",
+                f"`{w.query.describe()}`",
+                DELIVERY_LABELS.get(w.delivery, w.delivery),
+                "active" if w.enabled else "paused",
+            ]
+            if w.delivers_to_discord:
+                parts.append(f"posts in <#{w.channel_id}>")
+            if w.notify_role_id:
+                parts.append(f"pings <@&{w.notify_role_id}>")
+            if w.notify_user_id:
+                parts.append(f"pings <@{w.notify_user_id}>")
+            if w.emails:
+                parts.append(f"{len(w.emails)} e-mail address{'es' if len(w.emails) != 1 else ''}")
+            lines.append(" · ".join(parts))
+        await interaction.response.send_message(
+            "\n".join(lines)[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    @app_commands.command(name="edit", description="Change a company watch. Only the options you fill in change")
+    @app_commands.describe(
+        watch_id="The number shown by /companywatch list",
+        companies=COMPANIES_HELP + ". Replaces the list",
+        delivery=DELIVERY_HELP,
+        emails="E-mail addresses, comma separated. Replaces the list; 'none' removes all",
+        notify_role="Discord role to ping (discord or both only)",
+        clear_notify_role="Stop pinging any role",
+        notify_user="Discord user to ping (discord or both only)",
+        clear_notify_user="Stop pinging any user",
+        role="New job title(s), comma separated",
+        yoe_min="New minimum years of experience",
+        yoe_max="New maximum years of experience",
+        location="New location, e.g. 'India' or 'India or remote'",
+        workplace=WORKPLACE_HELP,
+    )
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        watch_id: int,
+        companies: Optional[app_commands.Range[str, 2, 600]] = None,
+        delivery: Optional[DeliveryChoice] = None,
+        emails: Optional[app_commands.Range[str, 1, 1000]] = None,
+        notify_role: Optional[discord.Role] = None,
+        clear_notify_role: bool = False,
+        notify_user: Optional[discord.User] = None,
+        clear_notify_user: bool = False,
+        role: Optional[app_commands.Range[str, 2, 200]] = None,
+        yoe_min: Optional[app_commands.Range[int, 0, 40]] = None,
+        yoe_max: Optional[app_commands.Range[int, 0, 50]] = None,
+        location: Optional[app_commands.Range[str, 2, 100]] = None,
+        workplace: Optional[Workplace] = None,
+    ) -> None:
+        store = self.bot.store
+        watch = store.get_watch(watch_id)
+        if watch is None or watch.guild_id != interaction.guild_id or not watch.is_company_watch:
+            await interaction.response.send_message(f"No company watch #{watch_id} in this server.", ephemeral=True)
+            return
+        if (notify_role is not None and clear_notify_role) or (notify_user is not None and clear_notify_user):
+            await interaction.response.send_message(
+                "Use either a new role/user or the matching `clear_` option, not both.", ephemeral=True
+            )
+            return
+
+        changes: dict[str, object] = {}
+        if companies is not None:
+            names, bad_names = parse_companies(companies)
+            if bad_names or not names:
+                await interaction.response.send_message(_companies_text(bad_names), ephemeral=True)
+                return
+            changes["companies"] = names
+        if delivery is not None:
+            changes["delivery"] = delivery
+        if emails is not None:
+            if is_clear_request(emails):
+                changes["emails"] = []
+            else:
+                email_list, bad_emails = parse_emails(emails)
+                if bad_emails:
+                    await interaction.response.send_message(_bad_emails_text(bad_emails), ephemeral=True)
+                    return
+                changes["emails"] = email_list
+        if role is not None:
+            changes["role"] = role.strip()
+        if yoe_min is not None:
+            changes["yoe_min"] = float(yoe_min)
+        if yoe_max is not None:
+            changes["yoe_max"] = float(yoe_max)
+        if location is not None:
+            changes["location"] = location.strip()
+        if workplace is not None:
+            changes["workplace"] = workplace
+        if notify_role is not None:
+            changes["notify_role_id"] = notify_role.id
+        elif clear_notify_role:
+            changes["notify_role_id"] = None
+        if notify_user is not None:
+            changes["notify_user_id"] = notify_user.id
+        elif clear_notify_user:
+            changes["notify_user_id"] = None
+        if not changes:
+            await interaction.response.send_message("Nothing to change: fill in at least one option.", ephemeral=True)
+            return
+
+        new_min = float(changes.get("yoe_min", watch.yoe_min))  # type: ignore[arg-type]
+        new_max = float(changes.get("yoe_max", watch.yoe_max))  # type: ignore[arg-type]
+        if new_min > new_max:
+            await interaction.response.send_message(
+                f"The minimum years ({new_min:g}) cannot be greater than the maximum ({new_max:g}).", ephemeral=True
+            )
+            return
+        new_delivery = str(changes.get("delivery", watch.delivery))
+        new_emails = list(changes.get("emails", watch.emails))  # type: ignore[arg-type]
+        if new_delivery in ("email", "both") and not new_emails:
+            await interaction.response.send_message(
+                "E-mail delivery needs at least one address. Set `emails`, or choose `discord`.", ephemeral=True
+            )
+            return
+        if any(k in changes for k in ("role", "yoe_min", "yoe_max", "location", "workplace")):
+            query = build_query(
+                str(changes.get("role", watch.role)), new_min, new_max,
+                str(changes.get("location", watch.location)), str(changes.get("workplace", watch.workplace)),
+            )
+            if not query.roles:
+                await interaction.response.send_message("Please give at least one job title.", ephemeral=True)
+                return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            updated = await store.update_watch(watch_id, **changes)
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        if updated is None:
+            await interaction.followup.send(f"Company watch #{watch_id} no longer exists.", ephemeral=True)
+            return
+        lines = [
+            f"Company watch **#{updated.id}** updated: {', '.join(updated.companies)}.",
+            f"Search: `{updated.query.describe()}`",
+            f"Delivery: {DELIVERY_LABELS.get(updated.delivery, updated.delivery)}.",
+        ]
+        if updated.delivers_by_email:
+            lines.append(_emails_note(self.bot, len(updated.emails)))
+        if updated.delivery == "email" and (updated.notify_role_id or updated.notify_user_id):
+            lines.append("Mentions are only used with Discord delivery, so nobody is pinged for e-mail-only watches.")
+        lines.append("Jobs that were already sent are not sent again.")
+        await interaction.followup.send("\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    async def _change(self, interaction: discord.Interaction, watch_id: int, action: str) -> None:
+        store = self.bot.store
+        watch = store.get_watch(watch_id)
+        if watch is None or watch.guild_id != interaction.guild_id or not watch.is_company_watch:
+            await interaction.response.send_message(f"No company watch #{watch_id} in this server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            if action == "remove":
+                await store.remove_watch(watch_id)
+                text = f"Company watch #{watch_id} removed."
+            elif action == "pause":
+                await store.set_enabled(watch_id, False)
+                text = f"Company watch #{watch_id} paused."
+            else:
+                await store.set_enabled(watch_id, True)
+                text = f"Company watch #{watch_id} resumed."
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        await interaction.followup.send(text, ephemeral=True)
+
+    @app_commands.command(name="remove", description="Delete a company watch")
+    @app_commands.describe(watch_id="The number shown by /companywatch list")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def remove(self, interaction: discord.Interaction, watch_id: int) -> None:
+        await self._change(interaction, watch_id, "remove")
+
+    @app_commands.command(name="pause", description="Stop a company watch without deleting it")
+    @app_commands.describe(watch_id="The number shown by /companywatch list")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def pause(self, interaction: discord.Interaction, watch_id: int) -> None:
+        await self._change(interaction, watch_id, "pause")
+
+    @app_commands.command(name="resume", description="Start a paused company watch again")
+    @app_commands.describe(watch_id="The number shown by /companywatch list")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def resume(self, interaction: discord.Interaction, watch_id: int) -> None:
+        await self._change(interaction, watch_id, "resume")
+
+
 def register_commands(bot: "JobBot") -> None:
     tree = bot.tree
     tree.add_command(WatchGroup(bot))
+    tree.add_command(CompanyWatchGroup(bot))
 
     @tree.command(name="jobs", description="Search for jobs now, e.g. what you missed while away")
     @app_commands.guild_only()

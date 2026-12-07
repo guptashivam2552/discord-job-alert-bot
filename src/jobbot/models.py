@@ -54,6 +54,8 @@ class SearchQuery:
     yoe_max: float = 50
     locations: tuple[str, ...] = ("India",)
     workplaces: tuple[str, ...] = ALL_MODES  # any subset of onsite / hybrid / remote
+    # Company watches only. Not part of cache_key: sources that ignore companies share one fetch.
+    companies: tuple[str, ...] = ()
 
     @property
     def cache_key(self) -> str:
@@ -99,10 +101,34 @@ class Watch:
     created_by: int | None = None
     created_at: datetime | None = None
     emails: list[str] = field(default_factory=list)  # who also gets the hourly jobs by e-mail
+    # Company watches: a non-empty `companies` list makes this a company watch. It is delivered by
+    # `delivery` (email / discord / both) and never shows up as a channel watch.
+    companies: list[str] = field(default_factory=list)
+    delivery: str = "discord"
+    notify_user_id: int | None = None  # Discord user pinged with company watch posts
     query: SearchQuery = field(init=False)
 
     def __post_init__(self) -> None:
         self.rebuild_query()
+
+    @property
+    def is_company_watch(self) -> bool:
+        return bool(self.companies)
+
+    @property
+    def seen_scope(self) -> int:
+        """Key for the 'already seen' memory. Company watches use -id so they never share with a channel."""
+        return -self.id if self.is_company_watch else self.channel_id
+
+    @property
+    def delivers_to_discord(self) -> bool:
+        return (not self.is_company_watch) or self.delivery in ("discord", "both")
+
+    @property
+    def delivers_by_email(self) -> bool:
+        if not self.emails:
+            return False
+        return (not self.is_company_watch) or self.delivery in ("email", "both")
 
     def rebuild_query(self) -> None:
         """Recreates `query` from the raw fields. Call after editing role, years, location or workplace."""
@@ -110,5 +136,6 @@ class Watch:
         from .filters import build_query
 
         self.query = build_query(
-            self.role, self.yoe_min, self.yoe_max, self.location, self.workplace
+            self.role, self.yoe_min, self.yoe_max, self.location, self.workplace,
+            companies=tuple(self.companies),
         )

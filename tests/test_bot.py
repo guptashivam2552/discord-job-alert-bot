@@ -19,7 +19,13 @@ def test_commands_are_registered():
 
     async def check():
         names = {c.name for c in bot.tree.get_commands()}
-        assert names == {"watch", "jobs", "botstatus"}
+        assert names == {"watch", "companywatch", "jobs", "botstatus"}
+        company = next(c for c in bot.tree.get_commands() if c.name == "companywatch")
+        assert {c.name for c in company.commands} == {"add", "edit", "list", "remove", "pause", "resume"}
+        company_add = next(c for c in company.commands if c.name == "add")
+        assert {"companies", "delivery", "emails", "notify_role", "notify_user"} <= {
+            p.name for p in company_add.parameters
+        }
         watch = next(c for c in bot.tree.get_commands() if c.name == "watch")
         assert {c.name for c in watch.commands} == {"add", "edit", "list", "remove", "pause", "resume"}
         add = next(c for c in watch.commands if c.name == "add")

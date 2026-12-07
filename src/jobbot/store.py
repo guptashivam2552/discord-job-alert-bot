@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, TypeVar
 
+from .companies import join_companies, split_companies
 from .emails import join_emails, split_stored
 from .models import Watch
 from .util import utcnow
@@ -26,6 +27,7 @@ SEEN_RETENTION = timedelta(days=14)
 # The columns /watch edit may change. Also the allow-list for the UPDATE statement's column names.
 EDITABLE_WATCH_FIELDS = (
     "role", "yoe_min", "yoe_max", "location", "workplace", "notify_role_id", "emails",
+    "companies", "delivery", "notify_user_id",
 )
 T = TypeVar("T")
 
@@ -162,7 +164,10 @@ CREATE TABLE IF NOT EXISTS jobbot_watches (
     enabled       BOOLEAN NOT NULL DEFAULT TRUE,
     created_by    BIGINT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    emails        TEXT NOT NULL DEFAULT ''
+    emails        TEXT NOT NULL DEFAULT '',
+    companies     TEXT NOT NULL DEFAULT '',
+    delivery      TEXT NOT NULL DEFAULT 'discord',
+    notify_user_id BIGINT
 );
 CREATE INDEX IF NOT EXISTS jobbot_watches_channel_idx ON jobbot_watches (channel_id);
 CREATE TABLE IF NOT EXISTS jobbot_seen (
@@ -189,7 +194,13 @@ CREATE TABLE IF NOT EXISTS jobbot_source_status (
 """
 
 # Tables created by an older version lack newer columns; the schema above runs only once.
-_MIGRATE = "ALTER TABLE jobbot_watches ADD COLUMN IF NOT EXISTS emails TEXT NOT NULL DEFAULT ''"
+_MIGRATE = (
+    "ALTER TABLE jobbot_watches"
+    " ADD COLUMN IF NOT EXISTS emails TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS companies TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS delivery TEXT NOT NULL DEFAULT 'discord',"
+    " ADD COLUMN IF NOT EXISTS notify_user_id BIGINT"
+)
 
 _LOAD_ALL = f"""
 SELECT
@@ -280,11 +291,14 @@ class PostgresBackend(Backend):
         row = await self._run(
             lambda p: p.fetchrow(
                 "INSERT INTO jobbot_watches (guild_id, channel_id, role, yoe_min, yoe_max, location,"
-                " workplace, notify_role_id, created_by, emails) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+                " workplace, notify_role_id, created_by, emails, companies, delivery, notify_user_id)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"
                 " RETURNING id, created_at",
                 fields["guild_id"], fields["channel_id"], fields["role"], fields["yoe_min"],
                 fields["yoe_max"], fields["location"], fields["workplace"],
                 fields.get("notify_role_id"), fields.get("created_by"), fields.get("emails", ""),
+                fields.get("companies", ""), fields.get("delivery", "discord"),
+                fields.get("notify_user_id"),
             )
         )
         return int(row["id"]), row["created_at"]
@@ -421,6 +435,9 @@ class Store:
             created_by=int(raw["created_by"]) if raw.get("created_by") else None,
             created_at=_parse_ts(raw.get("created_at")),
             emails=split_stored(raw.get("emails")),
+            companies=split_companies(raw.get("companies")),
+            delivery=raw.get("delivery") or "discord",
+            notify_user_id=int(raw["notify_user_id"]) if raw.get("notify_user_id") else None,
         )
 
     async def close(self) -> None:
@@ -435,15 +452,23 @@ class Store:
         return [w for w in self.all_watches() if w.enabled]
 
     def watches_for_channel(self, channel_id: int) -> list[Watch]:
-        return [w for w in self.all_watches() if w.channel_id == channel_id]
+        """Channel watches only. Company watches are listed by company_watches()."""
+        return [w for w in self.all_watches() if w.channel_id == channel_id and not w.is_company_watch]
+
+    def company_watches(self, guild_id: int) -> list[Watch]:
+        return [w for w in self.all_watches() if w.guild_id == guild_id and w.is_company_watch]
 
     def watch_count(self, *, guild_id: int | None = None, channel_id: int | None = None) -> int:
         return sum(
             1
             for w in self._watches.values()
-            if (guild_id is None or w.guild_id == guild_id)
+            if not w.is_company_watch
+            and (guild_id is None or w.guild_id == guild_id)
             and (channel_id is None or w.channel_id == channel_id)
         )
+
+    def company_count(self, guild_id: int) -> int:
+        return sum(1 for w in self._watches.values() if w.is_company_watch and w.guild_id == guild_id)
 
     def get_watch(self, watch_id: int) -> Watch | None:
         return self._watches.get(watch_id)
@@ -461,16 +486,24 @@ class Store:
         notify_role_id: int | None,
         created_by: int | None,
         emails: list[str] | None = None,
+        companies: list[str] | None = None,
+        delivery: str = "discord",
+        notify_user_id: int | None = None,
     ) -> Watch:
         emails = list(emails or [])
+        companies = list(companies or [])
         fields = {
             "guild_id": guild_id, "channel_id": channel_id, "role": role, "yoe_min": yoe_min,
             "yoe_max": yoe_max, "location": location, "workplace": workplace,
             "notify_role_id": notify_role_id, "created_by": created_by,
             "emails": join_emails(emails),
+            "companies": join_companies(companies),
+            "delivery": delivery,
+            "notify_user_id": notify_user_id,
         }
         watch_id, created_at = await self.backend.insert_watch(fields)
         fields["emails"] = emails
+        fields["companies"] = companies
         watch = Watch(id=watch_id, created_at=created_at, enabled=True, **fields)
         self._watches[watch_id] = watch
         return watch
@@ -488,12 +521,16 @@ class Store:
             raise ValueError(f"cannot edit {sorted(unknown)}")
         if "emails" in changes:
             changes["emails"] = list(changes["emails"] or [])
+        if "companies" in changes:
+            changes["companies"] = list(changes["companies"] or [])
         changes = {k: v for k, v in changes.items() if getattr(watch, k) != v}
         if not changes:
             return watch
         stored = dict(changes)
         if "emails" in stored:
             stored["emails"] = join_emails(stored["emails"])
+        if "companies" in stored:
+            stored["companies"] = join_companies(stored["companies"])
         await self.backend.update_watch(watch_id, stored)
         for name, value in changes.items():
             setattr(watch, name, value)

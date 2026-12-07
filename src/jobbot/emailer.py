@@ -57,16 +57,33 @@ def _facts(job: Job, now: datetime) -> list[str]:
     return facts
 
 
+def _grouped(watch: Watch, jobs: list[Job]) -> list[Job]:
+    """Company watches group their jobs by company (newest first inside each group)."""
+    if not watch.is_company_watch:
+        return list(jobs)
+    return sorted(jobs, key=lambda j: (j.company or "").casefold())
+
+
 def build_subject(watch: Watch, jobs: list[Job]) -> str:
     noun = "job" if len(jobs) == 1 else "jobs"
+    if watch.is_company_watch:
+        return truncate(_one_line(f"{len(jobs)} new {noun} at {', '.join(watch.companies)}"), 150)
     return truncate(_one_line(f"{len(jobs)} new {noun}: {watch.query.describe()}"), 150)
 
 
 def build_text(watch: Watch, jobs: list[Job], now: datetime | None = None) -> str:
     now = now or utcnow()
     noun = "job" if len(jobs) == 1 else "jobs"
-    lines = [f"{len(jobs)} new {noun} for: {watch.query.describe()}", ""]
-    for index, job in enumerate(jobs, start=1):
+    if watch.is_company_watch:
+        head = f"{len(jobs)} new {noun} at {', '.join(watch.companies)}"
+    else:
+        head = f"{len(jobs)} new {noun} for: {watch.query.describe()}"
+    lines = [head, ""]
+    previous_company: str | None = None
+    for index, job in enumerate(_grouped(watch, jobs), start=1):
+        if watch.is_company_watch and job.company != previous_company:
+            previous_company = job.company
+            lines.append(f"== {_one_line(job.company) or 'Unknown company'} ==")
         lines.append(f"{index}. {_one_line(job.title)}")
         where = " - ".join(part for part in (_one_line(job.company), _one_line(job.location)) if part)
         if where:
@@ -83,7 +100,14 @@ def build_html(watch: Watch, jobs: list[Job], now: datetime | None = None) -> st
     esc = html.escape
     noun = "job" if len(jobs) == 1 else "jobs"
     rows: list[str] = []
-    for job in jobs:
+    previous_company: str | None = None
+    for job in _grouped(watch, jobs):
+        if watch.is_company_watch and job.company != previous_company:
+            previous_company = job.company
+            rows.append(
+                '<tr><td style="padding:16px 0 2px 0;font-size:15px;font-weight:700;color:#111827">'
+                f"{esc(_one_line(job.company) or 'Unknown company')}</td></tr>"
+            )
         url = _safe_url(job.url)
         title = esc(_one_line(job.title) or "Job")
         title_html = (
@@ -114,7 +138,11 @@ def build_html(watch: Watch, jobs: list[Job], now: datetime | None = None) -> st
         '<table role="presentation" width="100%" style="max-width:640px;margin:0 auto;background:#ffffff;'
         'padding:16px 20px;border-radius:8px"><tr><td>'
         f'<h2 style="margin:0 0 4px 0;font-size:18px">{len(jobs)} new {noun}</h2>'
-        f'<div style="font-size:13px;color:#6b7280;margin-bottom:8px">{esc(watch.query.describe())}</div>'
+        + (
+            f'<div style="font-size:13px;color:#6b7280;margin-bottom:8px">{esc(", ".join(watch.companies))}</div>'
+            if watch.is_company_watch
+            else f'<div style="font-size:13px;color:#6b7280;margin-bottom:8px">{esc(watch.query.describe())}</div>'
+        ) +
         f'<table role="presentation" width="100%">{"".join(rows)}</table>'
         f'<p style="font-size:12px;color:#9ca3af;margin-top:16px">{esc(_footer_text(watch))}</p>'
         "</td></tr></table></body></html>"
@@ -122,6 +150,11 @@ def build_html(watch: Watch, jobs: list[Job], now: datetime | None = None) -> st
 
 
 def _footer_text(watch: Watch) -> str:
+    if watch.is_company_watch:
+        return (
+            f"You get this because company watch #{watch.id} lists your address. "
+            "Ask a server admin to run /companywatch edit to remove it."
+        )
     return (
         f"You get this because job alert #{watch.id} in a Discord channel lists your address. "
         "Ask a server admin to run /watch edit to remove it."

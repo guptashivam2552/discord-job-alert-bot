@@ -24,6 +24,8 @@ class JobSource(ABC):
     undated: bool = False
     # Experience can only be read with a second request per job (see enrich()).
     needs_enrich: bool = False
+    # The source can search for specific companies (query.companies), so its cache key includes them.
+    uses_companies: bool = False
 
     def supports(self, query: SearchQuery) -> bool:
         return True

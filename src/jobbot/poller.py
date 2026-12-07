@@ -1,4 +1,7 @@
-"""The hourly run: find new jobs for every enabled watch and hand them to a publisher."""
+"""The hourly run: find new jobs for every enabled watch and hand them to a publisher.
+
+Channel watches post to Discord (and optionally e-mail). Company watches deliver by e-mail,
+Discord, or both, as chosen per watch. Both kinds share the same fetch, filter and seen logic."""
 
 from __future__ import annotations
 
@@ -8,8 +11,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from .companies import job_in_companies
 from .models import Job, Watch
-from .service import JobService, sort_jobs
+from .service import CollectResult, JobService, sort_jobs
 from .store import Store
 from .util import utcnow
 
@@ -88,10 +92,17 @@ class Poller:
         if pending:
             await asyncio.wait(pending, timeout=timeout)
 
+    def _runnable(self, watch: Watch) -> bool:
+        # An e-mail-only company watch cannot deliver anything without an e-mailer. Skipping it keeps
+        # its jobs unseen, so they are delivered once e-mail is configured.
+        if watch.is_company_watch and watch.delivery == "email" and self.emailer is None:
+            return False
+        return True
+
     async def run_once(self) -> RunReport:
         report = RunReport()
         ops_before = self.store.ops
-        watches = self.store.enabled_watches()
+        watches = [w for w in self.store.enabled_watches() if self._runnable(w)]
         report.watches = len(watches)
         if not watches:
             return report
@@ -103,14 +114,21 @@ class Poller:
         attempted: set[str] = set()
         failed: dict[str, str] = {}
         budget = ENRICH_BUDGET_PER_RUN
+        # Compute once per run: watches with the same search share one collect, and a job's
+        # detail page is read at most once, however many watches it matches.
+        collect_memo: dict[tuple[str, tuple[str, ...]], CollectResult] = {}
+        enrich_memo: dict[str, Job | None] = {}
 
         for watch in watches:
             try:
-                budget = await self._run_watch(watch, windows, now, budget, attempted, failed, report)
+                budget = await self._run_watch(
+                    watch, windows, now, budget, attempted, failed, report, collect_memo, enrich_memo
+                )
             except Exception:  # noqa: BLE001 - one broken watch must not stop the others
                 log.exception("watch %s failed", watch.id)
 
-        await self._update_status(attempted, failed, now, watches)
+        channel_watches = [w for w in watches if not w.is_company_watch]
+        await self._update_status(attempted, failed, now, channel_watches)
         await self.store.prune_if_due()
         report.errors = failed
         report.db_ops = self.store.ops - ops_before
@@ -125,15 +143,27 @@ class Poller:
         attempted: set[str],
         failed: dict[str, str],
         report: RunReport,
+        collect_memo: dict[tuple[str, tuple[str, ...]], CollectResult],
+        enrich_memo: dict[str, Job | None],
     ) -> int:
-        collected = await self.service.collect(watch.query, windows, now=now)
+        memo_key = (watch.query.cache_key, tuple(watch.query.companies))
+        collected = collect_memo.get(memo_key)
+        if collected is None:
+            collected = await self.service.collect(watch.query, windows, now=now)
+            collect_memo[memo_key] = collected
         attempted |= collected.attempted
         for name, err in collected.errors.items():
             failed[name] = str(err)
-        channel = watch.channel_id
+
+        scope = watch.seen_scope
+        # A company watch keeps only jobs from its companies. Channel watches keep everything.
+        candidates = [
+            j for j in collected.jobs
+            if not watch.is_company_watch or job_in_companies(j.company, watch.companies)
+        ]
 
         # Sources without timestamps: the first time we see one for this watch, just remember
-        # what is already listed so the channel is not flooded with the whole catalogue.
+        # what is already listed so nothing old is posted or e-mailed.
         baseline_rows: list[tuple[int, str]] = []
         baseline_uids: list[str] = []
         for name in collected.ok_sources:
@@ -141,39 +171,54 @@ class Poller:
             if source is None or not source.undated or self.store.has_baseline(watch.id, name):
                 continue
             baseline_rows.append((watch.id, name))
-            baseline_uids += [j.uid for j in collected.jobs if j.source == name]
+            baseline_uids += [j.uid for j in candidates if j.source == name]
         if baseline_rows:
-            await self.store.mark_seen(channel, baseline_uids)
+            await self.store.mark_seen(scope, baseline_uids)
             await self.store.add_baselines(baseline_rows)
             report.baselined += len(baseline_uids)
         baselined_sources = {name for _, name in baseline_rows}
 
         fresh = [
             j
-            for j in collected.jobs
-            if j.source not in baselined_sources and not self.store.is_seen(channel, j.uid)
+            for j in candidates
+            if j.source not in baselined_sources and not self.store.is_seen(scope, j.uid)
         ]
         if not fresh:
             return budget
 
-        needing = sum(1 for j in fresh if j.needs_detail)
-        enriched = await self.service.enrich(fresh, watch.query, budget=budget, now=now)
+        needing = sum(1 for j in fresh if j.needs_detail and j.uid not in enrich_memo)
+        enriched = await self.service.enrich(
+            fresh, watch.query, budget=budget, now=now, memo=enrich_memo
+        )
         budget = max(0, budget - min(needing, budget))
         accepted = sort_jobs(enriched.accepted)
         decided = [j.uid for j in accepted] + [j.uid for j in enriched.rejected]
 
         if not accepted:
-            await self.store.mark_seen(channel, decided)
+            await self.store.mark_seen(scope, decided)
             return budget
 
-        delivered = await self.publisher.post_jobs(watch, accepted)
-        if delivered:
-            await self.store.mark_seen(channel, decided)
-            report.posted += len(accepted)
-            # Only after Discord has them, and from the same list: nothing is recomputed.
+        wants_discord = watch.delivers_to_discord
+        wants_email = watch.delivers_by_email
+
+        to_post: list[Job] = []
+        if wants_discord:
+            # A company watch skips jobs its channel already got from a channel watch.
+            to_post = [j for j in accepted if not self.store.is_seen(watch.channel_id, j.uid)]
+            if to_post:
+                delivered = await self.publisher.post_jobs(watch, to_post)
+                if not delivered:
+                    # Nothing is marked and no e-mail is sent, so the retry next hour delivers both.
+                    log.warning("could not deliver jobs for watch %s; will retry next run", watch.id)
+                    return budget
+                report.posted += len(to_post)
+
+        await self.store.mark_seen(scope, decided)
+        if wants_discord and watch.is_company_watch and to_post:
+            await self.store.mark_seen(watch.channel_id, [j.uid for j in to_post])
+        if wants_email:
+            # Only after the Discord step, and from the same list: nothing is recomputed.
             self._queue_email(watch, accepted)
-        else:
-            log.warning("could not deliver jobs for watch %s; will retry next run", watch.id)
         return budget
 
     async def _update_status(
@@ -206,7 +251,7 @@ class Poller:
             f"Heads up: the **{source}** job source has failed {OUTAGE_NOTICE_AFTER} runs in a row "
             f"({error or 'unknown error'}). Other sources keep working and the bot will keep retrying."
         )
-        for channel_id in sorted({w.channel_id for w in watches}):
+        for channel_id in sorted({w.channel_id for w in watches if not w.is_company_watch}):
             try:
                 await self.publisher.post_notice(channel_id, text)
             except Exception:  # noqa: BLE001
