@@ -96,7 +96,7 @@ A watch can also e-mail its hourly results, through [Brevo](https://www.brevo.co
 Setup (values go in the server's `.env` only, never in git):
 
 ```
-BREVO_API_KEY=your Brevo API key (SMTP & API -> API Keys)
+BREVO_API_KEY=your Brevo API key, starts with xkeysib- (SMTP & API -> API Keys; not an SMTP key, which starts with xsmtpsib-)
 BREVO_SENDER_EMAIL=an address you verified in Brevo (Senders, Domains & IPs -> Senders)
 BREVO_SENDER_NAME=Job Alerts
 ```
