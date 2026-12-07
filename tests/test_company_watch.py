@@ -3,9 +3,10 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 from conftest import make_job, run
 from test_poller import FakePublisher, FakeSource
-from jobbot.commands import CompanyWatchGroup
+from jobbot.commands import BotAccessGroup, CompanyWatchGroup, WatchGroup, has_bot_access
 from jobbot.companies import (
     MAX_COMPANIES_PER_WATCH,
     company_matches,
@@ -474,3 +475,110 @@ def test_companywatch_commands_do_not_touch_other_guilds_or_channel_watches():
     assert store.get_watch(company.id) is not None  # wrong guild: untouched
     run(command(group, "remove").callback(group, fake_interaction(guild_id=1), watch_id=channel.id))
     assert store.get_watch(channel.id) is not None  # a channel watch is never a company watch
+
+
+# ------------------------------------------------------------ bot access role
+
+
+def access_interaction(*, perms=None, role_ids=(), store=None, guild_id=1):
+    interaction = fake_interaction(guild_id=guild_id)
+    interaction.permissions = perms or discord.Permissions.none()
+    interaction.user.roles = [SimpleNamespace(id=r) for r in role_ids]
+    interaction.client = SimpleNamespace(store=store)
+    return interaction
+
+
+def test_access_role_round_trips_through_the_store():
+    store = make_store()
+    assert store.access_role_id(1) is None
+    run(store.set_access_role(1, 77))
+    assert store.access_role_id(1) == 77 and store.access_role_id(2) is None
+    reloaded = Store(store.backend)
+    run(reloaded.start())
+    assert reloaded.access_role_id(1) == 77
+    run(reloaded.set_access_role(1, None))
+    assert reloaded.access_role_id(1) is None
+    again = Store(store.backend)
+    run(again.start())
+    assert again.access_role_id(1) is None
+
+
+def test_role_holders_get_access_whatever_their_permissions():
+    store = make_store()
+    run(store.set_access_role(1, 77))
+    for permission in ("manage_channels", "manage_guild"):
+        assert has_bot_access(access_interaction(role_ids=[5, 77], store=store), permission)
+        assert not has_bot_access(access_interaction(role_ids=[5], store=store), permission)
+
+
+def test_permissions_still_work_and_no_role_set_means_permissions_only():
+    store = make_store()
+    channel_staff = access_interaction(perms=discord.Permissions(manage_channels=True), store=store)
+    assert has_bot_access(channel_staff, "manage_channels")
+    assert not has_bot_access(channel_staff, "manage_guild")  # Manage Channels is not Manage Server
+    assert has_bot_access(access_interaction(perms=discord.Permissions(administrator=True), store=store), "manage_guild")
+    assert not has_bot_access(access_interaction(role_ids=[77], store=store), "manage_channels")  # nothing set
+
+
+def test_access_role_is_per_server():
+    store = make_store()
+    run(store.set_access_role(1, 77))
+    assert not has_bot_access(access_interaction(role_ids=[77], store=store, guild_id=2), "manage_guild")
+
+
+def test_every_management_command_uses_the_staff_check_but_listing_and_jobs_stay_open():
+    store = make_store()
+    run(store.set_access_role(1, 77))
+    bot = SimpleNamespace(store=store, emailer=None)
+    watch, company = WatchGroup(bot), CompanyWatchGroup(bot)
+    holder = access_interaction(role_ids=[77], store=store)
+    stranger = access_interaction(role_ids=[5], store=store)
+    for group in (watch, company):
+        for name in ("add", "edit", "pause", "resume", "remove"):
+            checks = group.get_command(name).checks
+            assert len(checks) == 1
+            assert run(checks[0](holder)) is True
+            try:
+                run(checks[0](stranger))
+            except discord.app_commands.MissingPermissions:
+                pass
+            else:  # pragma: no cover
+                raise AssertionError(f"{name} let a stranger in")
+        assert group.get_command("list").checks == []
+
+
+def test_botaccess_commands_set_show_and_clear_the_role():
+    store = make_store()
+    group = BotAccessGroup(SimpleNamespace(store=store, emailer=None))
+    role = MagicMock()
+    role.id = 77
+    role.is_default.return_value = False
+
+    run(group.get_command("set").callback(group, fake_interaction(), role=role))
+    assert store.access_role_id(1) == 77
+
+    shown = fake_interaction()
+    shown.guild = MagicMock()
+    shown.guild.get_role.return_value = role
+    run(group.get_command("show").callback(group, shown))
+    assert "Access role" in sent_text(shown)
+
+    run(group.get_command("clear").callback(group, fake_interaction()))
+    assert store.access_role_id(1) is None
+
+
+def test_botaccess_refuses_everyone_and_reports_a_deleted_role():
+    store = make_store()
+    group = BotAccessGroup(SimpleNamespace(store=store, emailer=None))
+    everyone = MagicMock()
+    everyone.id = 1
+    everyone.is_default.return_value = True
+    run(group.get_command("set").callback(group, fake_interaction(), role=everyone))
+    assert store.access_role_id(1) is None
+
+    run(store.set_access_role(1, 88))
+    shown = fake_interaction()
+    shown.guild = MagicMock()
+    shown.guild.get_role.return_value = None  # the role was deleted in Discord
+    run(group.get_command("show").callback(group, shown))
+    assert "no longer exists" in sent_text(shown)

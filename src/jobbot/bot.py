@@ -92,7 +92,17 @@ class JobBot(discord.Client):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         if isinstance(error, app_commands.MissingPermissions):
-            message = "You need the **Manage Channels** permission (or Manage Server for `/botstatus`) for that."
+            needed = error.missing_permissions[0] if error.missing_permissions else "manage_guild"
+            label = "Manage Channels" if needed == "manage_channels" else "Manage Server"
+            command = interaction.command
+            root = command.root_parent or command if command is not None else None
+            if root is not None and root.name == "botaccess":
+                message = "Only people with the **Manage Server** permission can change the bot access role."
+            else:
+                message = (
+                    f"You need the **{label}** permission, or the server's bot access role, for that. "
+                    "A server admin can set that role with `/botaccess set`."
+                )
         elif isinstance(error, app_commands.CommandOnCooldown):
             message = f"Slow down a little: try again in {int(error.retry_after) + 1}s."
         elif isinstance(error, app_commands.NoPrivateMessage):

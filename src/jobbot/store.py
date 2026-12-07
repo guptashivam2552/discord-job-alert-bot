@@ -83,6 +83,10 @@ class Backend(ABC):
     @abstractmethod
     async def prune_seen(self, older_than: datetime) -> None: ...
 
+    @abstractmethod
+    async def set_access_role(self, guild_id: int, role_id: int | None) -> None:
+        """Saves (or with None, removes) the role that may use the bot's commands in a server."""
+
     async def close(self) -> None:  # pragma: no cover - trivial
         return None
 
@@ -97,6 +101,7 @@ class MemoryBackend(Backend):
         self.seen: dict[tuple[int, str, str], datetime] = {}
         self.baselines: set[tuple[int, str]] = set()
         self.statuses: dict[str, SourceStatus] = {}
+        self.access: dict[int, int] = {}
 
     async def load_all(self) -> dict[str, list[Any]]:
         self.ops += 1
@@ -105,7 +110,15 @@ class MemoryBackend(Backend):
             "seen": [[c, s, j, ts] for (c, s, j), ts in self.seen.items()],
             "baselines": [[w, s] for w, s in self.baselines],
             "statuses": list(self.statuses.values()),
+            "access": [[g, r] for g, r in self.access.items()],
         }
+
+    async def set_access_role(self, guild_id: int, role_id: int | None) -> None:
+        self.ops += 1
+        if role_id is None:
+            self.access.pop(guild_id, None)
+        else:
+            self.access[guild_id] = role_id
 
     async def insert_watch(self, fields: dict[str, Any]) -> tuple[int, datetime]:
         self.ops += 1
@@ -191,6 +204,10 @@ CREATE TABLE IF NOT EXISTS jobbot_source_status (
     last_error_at        TIMESTAMPTZ,
     notified             BOOLEAN NOT NULL DEFAULT FALSE
 );
+CREATE TABLE IF NOT EXISTS jobbot_guild_settings (
+    guild_id       BIGINT PRIMARY KEY,
+    access_role_id BIGINT
+);
 """
 
 # Tables created by an older version lack newer columns; the schema above runs only once.
@@ -200,6 +217,8 @@ _MIGRATE = (
     " ADD COLUMN IF NOT EXISTS companies TEXT NOT NULL DEFAULT '',"
     " ADD COLUMN IF NOT EXISTS delivery TEXT NOT NULL DEFAULT 'discord',"
     " ADD COLUMN IF NOT EXISTS notify_user_id BIGINT"
+    "; CREATE TABLE IF NOT EXISTS jobbot_guild_settings"
+    " (guild_id BIGINT PRIMARY KEY, access_role_id BIGINT)"
 )
 
 _LOAD_ALL = f"""
@@ -209,7 +228,9 @@ SELECT
      FROM jobbot_seen s WHERE s.seen_at > now() - interval '{SEEN_RETENTION.days} days') AS seen,
   (SELECT COALESCE(json_agg(json_build_array(b.watch_id, b.source)), '[]'::json)
      FROM jobbot_baselines b) AS baselines,
-  (SELECT COALESCE(json_agg(t), '[]'::json) FROM jobbot_source_status t) AS statuses
+  (SELECT COALESCE(json_agg(t), '[]'::json) FROM jobbot_source_status t) AS statuses,
+  (SELECT COALESCE(json_agg(json_build_array(g.guild_id, g.access_role_id)), '[]'::json)
+     FROM jobbot_guild_settings g WHERE g.access_role_id IS NOT NULL) AS access
 """
 
 
@@ -274,7 +295,7 @@ class PostgresBackend(Backend):
     async def load_all(self) -> dict[str, list[Any]]:
         row = await self._run(lambda p: p.fetchrow(_LOAD_ALL))
         out: dict[str, list[Any]] = {}
-        for key in ("watches", "seen", "baselines", "statuses"):
+        for key in ("watches", "seen", "baselines", "statuses", "access"):
             value = row[key]
             out[key] = json.loads(value) if isinstance(value, str) else (value or [])
         for status in out["statuses"]:
@@ -371,6 +392,20 @@ class PostgresBackend(Backend):
     async def prune_seen(self, older_than: datetime) -> None:
         await self._run(lambda p: p.execute("DELETE FROM jobbot_seen WHERE seen_at < $1", older_than))
 
+    async def set_access_role(self, guild_id: int, role_id: int | None) -> None:
+        if role_id is None:
+            await self._run(
+                lambda p: p.execute("DELETE FROM jobbot_guild_settings WHERE guild_id = $1", guild_id)
+            )
+            return
+        await self._run(
+            lambda p: p.execute(
+                "INSERT INTO jobbot_guild_settings (guild_id, access_role_id) VALUES ($1, $2)"
+                " ON CONFLICT (guild_id) DO UPDATE SET access_role_id = EXCLUDED.access_role_id",
+                guild_id, role_id,
+            )
+        )
+
     async def close(self) -> None:
         if self._pool is not None:
             await self._pool.close()
@@ -399,6 +434,7 @@ class Store:
         self._seen: dict[tuple[int, str], datetime] = {}  # (channel_id, "source:job_id") -> when
         self._baselines: set[tuple[int, str]] = set()
         self._status: dict[str, SourceStatus] = {}
+        self._access_roles: dict[int, int] = {}  # guild_id -> role allowed to use the bot's commands
         self._last_prune = utcnow()
 
     @property
@@ -414,6 +450,7 @@ class Store:
             self._seen[(int(channel_id), f"{source}:{job_id}")] = seen_at or utcnow()
         self._baselines = {(int(w), s) for w, s in data["baselines"]}
         self._status = {s.source: s for s in data["statuses"]}
+        self._access_roles = {int(g): int(r) for g, r in data.get("access", []) if r}
         log.info(
             "loaded %d watches, %d seen jobs, %d baselines",
             len(self._watches), len(self._seen), len(self._baselines),
@@ -442,6 +479,19 @@ class Store:
 
     async def close(self) -> None:
         await self.backend.close()
+
+    # ---- bot access role (reads never touch the database)
+
+    def access_role_id(self, guild_id: int | None) -> int | None:
+        return self._access_roles.get(guild_id) if guild_id else None
+
+    async def set_access_role(self, guild_id: int, role_id: int | None) -> None:
+        """Saves the role first, so a database error leaves memory unchanged."""
+        await self.backend.set_access_role(guild_id, role_id)
+        if role_id is None:
+            self._access_roles.pop(guild_id, None)
+        else:
+            self._access_roles[guild_id] = role_id
 
     # ---- watches (reads never touch the database)
 

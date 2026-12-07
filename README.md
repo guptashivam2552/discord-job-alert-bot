@@ -161,6 +161,31 @@ badge, how long ago it was posted, and the source.
 | `/companywatch pause`, `/companywatch resume`, `/companywatch remove` | Manage Server | Manage a company watch by its number |
 | `/jobs` | anyone | Search now. With no `role`, uses this channel's watches |
 | `/botstatus` | Manage Server | Source health and database statements used |
+| `/botaccess set`, `/botaccess clear`, `/botaccess show` | Manage Server | Choose, remove or show the role that may use the bot (see below) |
+
+### Letting a role use the bot
+
+By default `/watch` needs **Manage Channels** and `/companywatch` and `/botstatus` need **Manage
+Server**. To let a group of people use the bot without handing out those permissions, pick one
+role:
+
+```
+/botaccess set role:@Job-hunters
+```
+
+- Everyone holding that role can use `/watch`, `/companywatch` and `/botstatus` in **any channel**,
+  whatever their other permissions. People with the normal permissions keep working too.
+- **Only Manage Server can change it.** Role members cannot give access to others, and `/botaccess`
+  itself is hidden from them.
+- `/botaccess show` tells you the current role, `/botaccess clear` removes it. `@everyone` is
+  refused. One role per server. If the role is deleted in Discord, nobody has access through it
+  until you choose a new one.
+- It does not override Discord itself: members still need Discord's **Use Application Commands**
+  permission in the channel (and the bot needs **Send Messages** and **Embed Links** there to post
+  jobs). A server admin can also restrict commands per role or channel under Server Settings,
+  Integrations.
+- The bot reads the member's roles from the command Discord sends, and keeps the chosen role in
+  memory, so the check costs no database statement. Saving the role is one statement.
 
 ### `/watch add`
 
@@ -276,8 +301,8 @@ every other watch, keeps only jobs from those companies, and delivers them your 
 - **Each company watch has its own filters**: `role`, `yoe_min`, `yoe_max`, `location` and
   `workplace`, the same options as `/watch add`. The defaults are `software engineer`, any years,
   `India`, any work type.
-- **Needs Manage Server.** Creating, editing, pausing and removing company watches requires the
-  Manage Server permission, because they can e-mail people outside the server.
+- **Needs Manage Server** (or the bot access role from `/botaccess set`). Creating, editing, pausing
+  and removing company watches is restricted, because they can e-mail people outside the server.
 
 ### How a company watch matches
 
@@ -335,6 +360,7 @@ plenty, because the bot is built around that budget:
 | `jobbot_seen` | Jobs already posted per channel (source, job id, time). This is the "do not repost" memory |
 | `jobbot_baselines` | Which undated sources a watch has already recorded |
 | `jobbot_source_status` | Per source: last success, consecutive failures, last error. Decides each source's look-back window |
+| `jobbot_guild_settings` | Per server: the bot access role chosen with `/botaccess set` |
 
 There is no table of "jobs waiting to be sent": new jobs are found fresh from the sources each
 hour, and `jobbot_seen` decides which of them are new. After a restart the bot reloads these
@@ -483,7 +509,9 @@ variables win over `.env`.
   only how many addresses were saved, `/watch edit` replies are private to the person who ran the
   command, and `/watch list` shows only a count.
 - **Permissions.** Creating, editing, pausing and removing watches needs **Manage Channels**.
-  `/botstatus` needs **Manage Server**. Pings only mention the configured role, never `@everyone`.
+  `/companywatch` and `/botstatus` need **Manage Server**. Members of the optional bot access role
+  (`/botaccess set`) can use all of them. Pings only mention the configured role or user, never
+  `@everyone`.
 - **Job sites** are only read through public pages and feeds, with no logins or cookies.
 
 ## Troubleshooting

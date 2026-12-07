@@ -63,13 +63,42 @@ async def _db_guard(interaction: discord.Interaction, exc: Exception) -> None:
         await interaction.response.send_message(message, ephemeral=True)
 
 
+PERMISSION_LABELS = {"manage_channels": "Manage Channels", "manage_guild": "Manage Server"}
+
+
+def has_bot_access(interaction: discord.Interaction, permission: str) -> bool:
+    """True for anyone with the Discord permission, or holding the server's bot access role.
+
+    Discord sends the member's role ids with every command, so no extra request is needed. The access
+    role is read from memory."""
+    perms = interaction.permissions
+    if perms.administrator or getattr(perms, permission, False):
+        return True
+    role_id = interaction.client.store.access_role_id(interaction.guild_id)  # type: ignore[attr-defined]
+    if role_id is None:
+        return False
+    return any(role.id == role_id for role in getattr(interaction.user, "roles", ()))
+
+
+def staff_only(permission: str):
+    """Command check: the Discord permission OR the server's bot access role (see /botaccess)."""
+
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if has_bot_access(interaction, permission):
+            return True
+        raise app_commands.MissingPermissions([permission])
+
+    return app_commands.check(predicate)
+
+
 class WatchGroup(app_commands.Group):
     def __init__(self, bot: "JobBot") -> None:
+        # No default_permissions: Discord would hide the commands from the bot access role. The
+        # staff_only check on each command decides who may use them.
         super().__init__(
             name="watch",
             description="Set up hourly job alerts for this channel",
             guild_only=True,
-            default_permissions=discord.Permissions(manage_channels=True),
         )
         self.bot = bot
 
@@ -83,7 +112,7 @@ class WatchGroup(app_commands.Group):
         notify_role="Optional Discord role to ping when new jobs are posted",
         emails=EMAILS_HELP,
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @staff_only("manage_channels")
     async def add(
         self,
         interaction: discord.Interaction,
@@ -200,7 +229,7 @@ class WatchGroup(app_commands.Group):
         clear_notify_role="Stop pinging any role",
         emails="E-mail addresses, comma separated. Replaces the list; 'none' removes all",
     )
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @staff_only("manage_channels")
     async def edit(
         self,
         interaction: discord.Interaction,
@@ -336,19 +365,19 @@ class WatchGroup(app_commands.Group):
 
     @app_commands.command(name="remove", description="Delete a job alert")
     @app_commands.describe(watch_id="The number shown by /watch list")
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @staff_only("manage_channels")
     async def remove(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "remove")
 
     @app_commands.command(name="pause", description="Stop posting for a job alert without deleting it")
     @app_commands.describe(watch_id="The number shown by /watch list")
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @staff_only("manage_channels")
     async def pause(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "pause")
 
     @app_commands.command(name="resume", description="Start posting again for a paused job alert")
     @app_commands.describe(watch_id="The number shown by /watch list")
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @staff_only("manage_channels")
     async def resume(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "resume")
 
@@ -387,7 +416,6 @@ class CompanyWatchGroup(app_commands.Group):
             name="companywatch",
             description="Job alerts for specific companies, by e-mail and/or Discord",
             guild_only=True,
-            default_permissions=discord.Permissions(manage_guild=True),
         )
         self.bot = bot
 
@@ -404,7 +432,7 @@ class CompanyWatchGroup(app_commands.Group):
         location="e.g. 'India' or 'India or remote'",
         workplace=WORKPLACE_HELP,
     )
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def add(
         self,
         interaction: discord.Interaction,
@@ -550,7 +578,7 @@ class CompanyWatchGroup(app_commands.Group):
         location="New location, e.g. 'India' or 'India or remote'",
         workplace=WORKPLACE_HELP,
     )
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def edit(
         self,
         interaction: discord.Interaction,
@@ -687,27 +715,104 @@ class CompanyWatchGroup(app_commands.Group):
 
     @app_commands.command(name="remove", description="Delete a company watch")
     @app_commands.describe(watch_id="The number shown by /companywatch list")
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def remove(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "remove")
 
     @app_commands.command(name="pause", description="Stop a company watch without deleting it")
     @app_commands.describe(watch_id="The number shown by /companywatch list")
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def pause(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "pause")
 
     @app_commands.command(name="resume", description="Start a paused company watch again")
     @app_commands.describe(watch_id="The number shown by /companywatch list")
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def resume(self, interaction: discord.Interaction, watch_id: int) -> None:
         await self._change(interaction, watch_id, "resume")
+
+
+class BotAccessGroup(app_commands.Group):
+    """Choose one role whose members may use the bot's commands. Changing it needs the real
+    Manage Server permission, so role members cannot hand out access themselves."""
+
+    def __init__(self, bot: "JobBot") -> None:
+        super().__init__(
+            name="botaccess",
+            description="Choose a role that may use all of the job bot's commands",
+            guild_only=True,
+            default_permissions=discord.Permissions(manage_guild=True),
+        )
+        self.bot = bot
+
+    @app_commands.command(name="set", description="Let everyone with this role use /watch, /companywatch and /botstatus")
+    @app_commands.describe(role="The role to give access to")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def set_role(self, interaction: discord.Interaction, role: discord.Role) -> None:
+        if role.is_default():
+            await interaction.response.send_message(
+                "`@everyone` cannot be the access role. Pick a specific role.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.bot.store.set_access_role(interaction.guild_id, role.id)
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        await interaction.followup.send(
+            f"Members with {role.mention} can now use `/watch`, `/companywatch` and `/botstatus` in any "
+            "channel, whatever their other permissions.\n"
+            "They still need Discord's **Use Application Commands** permission in the channel, and the bot "
+            "needs **Send Messages** and **Embed Links** there to post jobs.\n"
+            "Only people with **Manage Server** can change this setting.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(name="clear", description="Remove the access role. Only the usual permissions work again")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def clear_role(self, interaction: discord.Interaction) -> None:
+        if self.bot.store.access_role_id(interaction.guild_id) is None:
+            await interaction.response.send_message("No access role is set.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.bot.store.set_access_role(interaction.guild_id, None)
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        await interaction.followup.send(
+            "Access role removed. Only people with **Manage Channels** (`/watch`) or **Manage Server** "
+            "(`/companywatch`, `/botstatus`) can use those commands now.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="show", description="Show which role has access to the job bot's commands")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def show_role(self, interaction: discord.Interaction) -> None:
+        role_id = self.bot.store.access_role_id(interaction.guild_id)
+        if role_id is None:
+            text = "No access role is set. Use `/botaccess set` to choose one."
+        else:
+            role = interaction.guild.get_role(role_id) if interaction.guild else None
+            if role is None:
+                text = (
+                    "The saved access role no longer exists in this server, so nobody has access through it. "
+                    "Choose a new one with `/botaccess set`."
+                )
+            else:
+                text = f"Access role: {role.mention}. Its members can use `/watch`, `/companywatch` and `/botstatus`."
+        await interaction.response.send_message(
+            text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 def register_commands(bot: "JobBot") -> None:
     tree = bot.tree
     tree.add_command(WatchGroup(bot))
     tree.add_command(CompanyWatchGroup(bot))
+    tree.add_command(BotAccessGroup(bot))
 
     @tree.command(name="jobs", description="Search for jobs now, e.g. what you missed while away")
     @app_commands.guild_only()
@@ -816,8 +921,7 @@ def register_commands(bot: "JobBot") -> None:
 
     @tree.command(name="botstatus", description="Show source health and database usage")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @staff_only("manage_guild")
     async def botstatus(interaction: discord.Interaction) -> None:
         now = utcnow()
         lines = []
