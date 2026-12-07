@@ -98,9 +98,14 @@ class Watch:
     enabled: bool = True
     created_by: int | None = None
     created_at: datetime | None = None
+    emails: list[str] = field(default_factory=list)  # who also gets the hourly jobs by e-mail
     query: SearchQuery = field(init=False)
 
     def __post_init__(self) -> None:
+        self.rebuild_query()
+
+    def rebuild_query(self) -> None:
+        """Recreates `query` from the raw fields. Call after editing role, years, location or workplace."""
         # Imported here to avoid a circular import (filters imports models).
         from .filters import build_query
 

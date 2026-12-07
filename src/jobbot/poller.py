@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -16,16 +17,20 @@ log = logging.getLogger(__name__)
 
 MIN_WINDOW = timedelta(minutes=65)
 MAX_WINDOW = timedelta(hours=24)
-MAX_POSTS_PER_WATCH = 15
 ENRICH_BUDGET_PER_RUN = 25
 OUTAGE_NOTICE_AFTER = 3  # consecutive failed runs before the channels are told once
 
 
 class Publisher(Protocol):
-    async def post_jobs(self, watch: Watch, jobs: list[Job], more: int) -> bool:
-        """Send the jobs to the watch's channel. False if it could not be delivered."""
+    async def post_jobs(self, watch: Watch, jobs: list[Job]) -> bool:
+        """Send all the jobs to the watch's channel. False if it could not be delivered."""
 
     async def post_notice(self, channel_id: int, text: str) -> None: ...
+
+
+class Emailer(Protocol):
+    async def send_watch_email(self, watch: Watch, jobs: list[Job]) -> bool:
+        """E-mail the jobs to the watch's addresses. Best effort."""
 
 
 @dataclass
@@ -46,10 +51,42 @@ def window_for(last_ok: datetime | None, now: datetime) -> timedelta:
 
 
 class Poller:
-    def __init__(self, service: JobService, store: Store, publisher: Publisher) -> None:
+    def __init__(
+        self,
+        service: JobService,
+        store: Store,
+        publisher: Publisher,
+        emailer: Emailer | None = None,
+    ) -> None:
         self.service = service
         self.store = store
         self.publisher = publisher
+        self.emailer = emailer
+        self._email_tasks: set[asyncio.Task[None]] = set()
+
+    def _queue_email(self, watch: Watch, jobs: list[Job]) -> None:
+        """Send the e-mail in the background so it can never hold up Discord or the next watch."""
+        if self.emailer is None or not watch.emails or not jobs:
+            return
+        try:
+            task = asyncio.create_task(self._send_email(watch, list(jobs)))
+        except RuntimeError:  # no running loop; nothing sensible to do
+            return
+        self._email_tasks.add(task)
+        task.add_done_callback(self._email_tasks.discard)
+
+    async def _send_email(self, watch: Watch, jobs: list[Job]) -> None:
+        try:
+            assert self.emailer is not None
+            await self.emailer.send_watch_email(watch, jobs)
+        except Exception:  # noqa: BLE001
+            log.exception("e-mail for watch %s failed", watch.id)
+
+    async def drain_emails(self, timeout: float | None = None) -> None:
+        """Wait for e-mails still being sent (used when shutting down and in tests)."""
+        pending = list(self._email_tasks)
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
 
     async def run_once(self) -> RunReport:
         report = RunReport()
@@ -129,12 +166,12 @@ class Poller:
             await self.store.mark_seen(channel, decided)
             return budget
 
-        shown = accepted[:MAX_POSTS_PER_WATCH]
-        more = len(accepted) - len(shown)
-        delivered = await self.publisher.post_jobs(watch, shown, more)
+        delivered = await self.publisher.post_jobs(watch, accepted)
         if delivered:
             await self.store.mark_seen(channel, decided)
-            report.posted += len(shown)
+            report.posted += len(accepted)
+            # Only after Discord has them, and from the same list: nothing is recomputed.
+            self._queue_email(watch, accepted)
         else:
             log.warning("could not deliver jobs for watch %s; will retry next run", watch.id)
         return budget

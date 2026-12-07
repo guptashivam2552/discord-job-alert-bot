@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from conftest import NOW, make_job, run
 from jobbot.models import Job
-from jobbot.poller import MAX_POSTS_PER_WATCH, MAX_WINDOW, MIN_WINDOW, Poller, window_for
+from jobbot.poller import MAX_WINDOW, MIN_WINDOW, Poller, window_for
 from jobbot.service import JobService
 from jobbot.sources.base import JobSource, SourceError
 from jobbot.store import MemoryBackend, Store
@@ -33,14 +33,14 @@ class FakeSource(JobSource):
 
 class FakePublisher:
     def __init__(self):
-        self.posts: list[tuple[int, list[Job], int]] = []
+        self.posts: list[tuple[int, list[Job]]] = []
         self.notices: list[tuple[int, str]] = []
         self.deliver = True
 
-    async def post_jobs(self, watch, jobs, more):
+    async def post_jobs(self, watch, jobs):
         if not self.deliver:
             return False
-        self.posts.append((watch.id, list(jobs), more))
+        self.posts.append((watch.id, list(jobs)))
         return True
 
     async def post_notice(self, channel_id, text):
@@ -149,14 +149,14 @@ def test_enrichment_rejects_experience_mismatch_and_remembers_it():
     assert store.is_seen(10, "undated:junior")
 
 
-def test_cap_per_watch_and_nothing_reposted_later():
+def test_every_job_is_posted_and_nothing_reposted_later():
     source = FakeSource()
-    poller, _, publisher = setup(source)
-    jobs_posted_now(source, [str(i) for i in range(MAX_POSTS_PER_WATCH + 6)])
+    poller, store, publisher = setup(source)
+    jobs_posted_now(source, [str(i) for i in range(21)])
     report = run_poll(poller)
-    assert report.posted == MAX_POSTS_PER_WATCH
-    _, shown, more = publisher.posts[0]
-    assert len(shown) == MAX_POSTS_PER_WATCH and more == 6
+    assert report.posted == 21
+    assert len(publisher.posts) == 1 and len(publisher.posts[0][1]) == 21
+    assert all(store.is_seen(10, f"fake:{i}") for i in range(21))
     assert run_poll(poller).posted == 0
 
 

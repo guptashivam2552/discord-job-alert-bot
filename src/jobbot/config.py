@@ -53,6 +53,13 @@ class Settings:
     enabled_sources: list[str] = field(default_factory=list)
     port: int = 8080
     log_level: str = "INFO"
+    brevo_api_key: str | None = None
+    brevo_sender_email: str | None = None
+    brevo_sender_name: str = "Job Alerts"
+
+    @property
+    def email_enabled(self) -> bool:
+        return bool(self.brevo_api_key and self.brevo_sender_email)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -73,4 +80,7 @@ class Settings:
             enabled_sources=[s.strip().lower() for s in sources.split(",") if s.strip()],
             port=_int("PORT", 8080),
             log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
+            brevo_api_key=os.environ.get("BREVO_API_KEY", "").strip() or None,
+            brevo_sender_email=os.environ.get("BREVO_SENDER_EMAIL", "").strip() or None,
+            brevo_sender_name=os.environ.get("BREVO_SENDER_NAME", "").strip() or "Job Alerts",
         )

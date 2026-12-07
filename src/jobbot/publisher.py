@@ -24,7 +24,7 @@ class DiscordPublisher:
             channel = await self.client.fetch_channel(channel_id)
         return channel  # type: ignore[return-value]
 
-    async def post_jobs(self, watch: Watch, jobs: list[Job], more: int) -> bool:
+    async def post_jobs(self, watch: Watch, jobs: list[Job]) -> bool:
         try:
             channel = await self._channel(watch.channel_id)
         except discord.NotFound:
@@ -41,10 +41,8 @@ class DiscordPublisher:
             return False
 
         ping = f"<@&{watch.notify_role_id}> " if watch.notify_role_id else ""
-        noun = "job" if len(jobs) + more == 1 else "jobs"
-        header = f"{ping}**{len(jobs) + more} new {noun}** for `{watch.query.describe()}` (watch #{watch.id})"
-        if more:
-            header += f"\nShowing the newest {len(jobs)}. Use `/jobs` to search for more."
+        noun = "job" if len(jobs) == 1 else "jobs"
+        header = f"{ping}**{len(jobs)} new {noun}** for `{watch.query.describe()}` (watch #{watch.id})"
         mentions = discord.AllowedMentions(
             everyone=False,
             users=False,

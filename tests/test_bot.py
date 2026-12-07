@@ -21,10 +21,17 @@ def test_commands_are_registered():
         names = {c.name for c in bot.tree.get_commands()}
         assert names == {"watch", "jobs", "botstatus"}
         watch = next(c for c in bot.tree.get_commands() if c.name == "watch")
-        assert {c.name for c in watch.commands} == {"add", "list", "remove", "pause", "resume"}
+        assert {c.name for c in watch.commands} == {"add", "edit", "list", "remove", "pause", "resume"}
         add = next(c for c in watch.commands if c.name == "add")
         params = {p.name for p in add.parameters}
-        assert {"role", "yoe_min", "yoe_max", "location", "workplace", "notify_role"} <= params
+        assert {"role", "yoe_min", "yoe_max", "location", "workplace", "notify_role", "emails"} <= params
+        edit = next(c for c in watch.commands if c.name == "edit")
+        assert {
+            "watch_id", "role", "yoe_min", "yoe_max", "location", "workplace",
+            "notify_role", "clear_notify_role", "emails",
+        } <= {p.name for p in edit.parameters}
+        jobs_cmd = next(c for c in bot.tree.get_commands() if c.name == "jobs")
+        assert "emails" not in {p.name for p in jobs_cmd.parameters}
         jobs = next(c for c in bot.tree.get_commands() if c.name == "jobs")
         assert {"since", "role", "yoe_min", "yoe_max", "location", "workplace"} <= {
             p.name for p in jobs.parameters

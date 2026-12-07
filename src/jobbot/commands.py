@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 import discord
 from discord import app_commands
 
+from .emails import MAX_EMAILS_PER_WATCH, is_clear_request, parse_emails
 from .filters import build_query
 from .formatting import EMBEDS_PER_MESSAGE, chunk_embeds, job_embed
 from .models import Job
@@ -29,7 +30,27 @@ MAX_SINCE = timedelta(days=7)
 Workplace = Literal["any", "onsite", "hybrid", "remote", "onsite+hybrid", "hybrid+remote", "onsite+remote"]
 WORKPLACE_HELP = "Work type: any (default), onsite, hybrid, remote, or a mix like onsite+hybrid"
 
+EMAILS_HELP = (
+    f"Comma separated e-mail addresses (up to {MAX_EMAILS_PER_WATCH}) that also get each hourly update"
+)
+
 WATCH_PERMISSION_TEXT = "You need the **Manage Channels** permission to change a channel's job alerts."
+
+
+def _bad_emails_text(bad: list[str]) -> str:
+    shown = ", ".join(f"`{b[:60]}`" for b in bad[:5])
+    return (
+        f"These e-mail addresses were not accepted: {shown}. "
+        f"Use valid addresses separated by commas, at most {MAX_EMAILS_PER_WATCH} per watch."
+    )
+
+
+def _emails_note(bot: "JobBot", count: int) -> str:
+    noun = "address" if count == 1 else "addresses"
+    text = f"E-mail: {count} {noun} will also get every hourly update (all new jobs in one e-mail)."
+    if bot.emailer is None:
+        text += " E-mail sending is not set up on this bot yet, so nothing is sent for now."
+    return text
 
 
 async def _db_guard(interaction: discord.Interaction, exc: Exception) -> None:
@@ -59,6 +80,7 @@ class WatchGroup(app_commands.Group):
         location="Where, e.g. 'India', 'Bangalore, Hyderabad' or 'India or remote'",
         workplace=WORKPLACE_HELP,
         notify_role="Optional Discord role to ping when new jobs are posted",
+        emails=EMAILS_HELP,
     )
     @app_commands.checks.has_permissions(manage_channels=True)
     async def add(
@@ -70,6 +92,7 @@ class WatchGroup(app_commands.Group):
         location: app_commands.Range[str, 2, 100] = "India",
         workplace: Workplace = "any",
         notify_role: Optional[discord.Role] = None,
+        emails: Optional[app_commands.Range[str, 1, 1000]] = None,
     ) -> None:
         await interaction.response.defer(ephemeral=False)
         store = self.bot.store
@@ -82,6 +105,12 @@ class WatchGroup(app_commands.Group):
         if not query.roles:
             await interaction.followup.send("Please give at least one job title.", ephemeral=True)
             return
+        email_list: list[str] = []
+        if emails and not is_clear_request(emails):
+            email_list, bad = parse_emails(emails)
+            if bad:
+                await interaction.followup.send(_bad_emails_text(bad), ephemeral=True)
+                return
         if store.watch_count(channel_id=interaction.channel_id) >= MAX_WATCHES_PER_CHANNEL:
             await interaction.followup.send(
                 f"This channel already has {MAX_WATCHES_PER_CHANNEL} watches. Remove one with `/watch remove`.",
@@ -122,6 +151,7 @@ class WatchGroup(app_commands.Group):
                 workplace=workplace,
                 notify_role_id=notify_role.id if notify_role else None,
                 created_by=interaction.user.id,
+                emails=email_list,
             )
         except DatabaseError as exc:
             await _db_guard(interaction, exc)
@@ -131,6 +161,8 @@ class WatchGroup(app_commands.Group):
             "New jobs from the last hour are posted here every hour. "
             "Use `/jobs` to look back further."
         )
+        if watch.emails:
+            text += "\n" + _emails_note(self.bot, len(watch.emails))
         if warnings:
             text += "\n" + "\n".join(warnings)
         await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
@@ -147,8 +179,127 @@ class WatchGroup(app_commands.Group):
         for w in watches:
             state = "active" if w.enabled else "paused"
             ping = f" · pings <@&{w.notify_role_id}>" if w.notify_role_id else ""
-            lines.append(f"**#{w.id}** `{w.query.describe()}` · {state}{ping}")
+            mail = f" · {len(w.emails)} e-mail{'s' if len(w.emails) != 1 else ''}" if w.emails else ""
+            lines.append(f"**#{w.id}** `{w.query.describe()}` · {state}{ping}{mail}")
         await interaction.response.send_message(
+            "\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    @app_commands.command(
+        name="edit", description="Change a job alert. Only the options you fill in are changed"
+    )
+    @app_commands.describe(
+        watch_id="The number shown by /watch list",
+        role="New job title(s), comma separated",
+        yoe_min="New minimum years of experience",
+        yoe_max="New maximum years of experience",
+        location="New location, e.g. 'India', 'Bangalore, Hyderabad' or 'India or remote'",
+        workplace=WORKPLACE_HELP,
+        notify_role="Discord role to ping when new jobs are posted",
+        clear_notify_role="Stop pinging any role",
+        emails="E-mail addresses, comma separated. Replaces the list; 'none' removes all",
+    )
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        watch_id: int,
+        role: Optional[app_commands.Range[str, 2, 200]] = None,
+        yoe_min: Optional[app_commands.Range[int, 0, 40]] = None,
+        yoe_max: Optional[app_commands.Range[int, 0, 50]] = None,
+        location: Optional[app_commands.Range[str, 2, 100]] = None,
+        workplace: Optional[Workplace] = None,
+        notify_role: Optional[discord.Role] = None,
+        clear_notify_role: bool = False,
+        emails: Optional[app_commands.Range[str, 1, 1000]] = None,
+    ) -> None:
+        store = self.bot.store
+        watch = store.get_watch(watch_id)
+        if watch is None or watch.guild_id != interaction.guild_id:
+            await interaction.response.send_message(f"No watch #{watch_id} in this server.", ephemeral=True)
+            return
+        if notify_role is not None and clear_notify_role:
+            await interaction.response.send_message(
+                "Use either `notify_role` or `clear_notify_role`, not both.", ephemeral=True
+            )
+            return
+
+        changes: dict[str, object] = {}
+        if role is not None:
+            changes["role"] = role.strip()
+        if yoe_min is not None:
+            changes["yoe_min"] = float(yoe_min)
+        if yoe_max is not None:
+            changes["yoe_max"] = float(yoe_max)
+        if location is not None:
+            changes["location"] = location.strip()
+        if workplace is not None:
+            changes["workplace"] = workplace
+        if notify_role is not None:
+            changes["notify_role_id"] = notify_role.id
+        elif clear_notify_role:
+            changes["notify_role_id"] = None
+        if emails is not None:
+            if is_clear_request(emails):
+                changes["emails"] = []
+            else:
+                email_list, bad = parse_emails(emails)
+                if bad:
+                    await interaction.response.send_message(_bad_emails_text(bad), ephemeral=True)
+                    return
+                changes["emails"] = email_list
+        if not changes:
+            await interaction.response.send_message(
+                "Nothing to change: fill in at least one option.", ephemeral=True
+            )
+            return
+
+        new_min = changes.get("yoe_min", watch.yoe_min)
+        new_max = changes.get("yoe_max", watch.yoe_max)
+        if new_min > new_max:  # type: ignore[operator]
+            await interaction.response.send_message(
+                f"The minimum years ({new_min:g}) cannot be greater than the maximum ({new_max:g}).",  # type: ignore[str-format]
+                ephemeral=True,
+            )
+            return
+        if any(k in changes for k in ("role", "yoe_min", "yoe_max", "location", "workplace")):
+            query = build_query(
+                str(changes.get("role", watch.role)), float(new_min), float(new_max),  # type: ignore[arg-type]
+                str(changes.get("location", watch.location)), str(changes.get("workplace", watch.workplace)),
+            )
+            if not query.roles:
+                await interaction.response.send_message("Please give at least one job title.", ephemeral=True)
+                return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            updated = await store.update_watch(watch_id, **changes)
+        except DatabaseError as exc:
+            await _db_guard(interaction, exc)
+            return
+        if updated is None:
+            await interaction.followup.send(f"Watch #{watch_id} no longer exists.", ephemeral=True)
+            return
+
+        lines = [f"Watch **#{updated.id}** updated: `{updated.query.describe()}`."]
+        if "emails" in changes:
+            lines.append(
+                _emails_note(self.bot, len(updated.emails)) if updated.emails else "E-mail alerts are off for this watch."
+            )
+        if updated.notify_role_id:
+            lines.append(f"Pings <@&{updated.notify_role_id}>.")
+        if notify_role is not None:
+            channel = interaction.guild.get_channel(updated.channel_id) if interaction.guild else None
+            me = interaction.guild.me if interaction.guild else None
+            if channel is not None and me is not None:
+                perms = channel.permissions_for(me)
+                if not (notify_role.mentionable or perms.mention_everyone):
+                    lines.append(
+                        f"{notify_role.mention} is not mentionable and I do not have **Mention Everyone**, "
+                        "so it will not be pinged. Make the role mentionable to fix this."
+                    )
+        lines.append("Jobs that were already posted are not posted again.")
+        await interaction.followup.send(
             "\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 

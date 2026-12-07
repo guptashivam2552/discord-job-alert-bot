@@ -50,7 +50,8 @@ Good to know:
 | Command | Who | What it does |
 | --- | --- | --- |
 | `/watch add` | Manage Channels | Save an hourly alert for this channel |
-| `/watch list` | anyone | Show this channel's alerts |
+| `/watch edit` | Manage Channels | Change any option of an alert; only the options you fill in change |
+| `/watch list` | anyone | Show this channel's alerts (e-mail addresses are never shown, only how many) |
 | `/watch pause`, `/watch resume`, `/watch remove` | Manage Channels | Manage an alert by its number |
 | `/jobs` | anyone | Search now. `since` is `30m`..`7d`. With no `role`, uses this channel's watches |
 | `/botstatus` | Manage Server | Source health and database statements used |
@@ -68,9 +69,41 @@ Good to know:
   site does not state still shows up for onsite and hybrid searches.
 - `notify_role`: a Discord role to ping with each hourly post (the role must be mentionable, or
   the bot needs **Mention Everyone**).
+- `emails`: comma separated e-mail addresses (up to 10) that also get each hourly update. See
+  [E-mail alerts](#e-mail-alerts).
 
-Limits: 10 watches per channel, 50 per server, at most 15 jobs per watch per hour (the rest are
-counted and you can use `/jobs`).
+`/watch edit watch_id:3 ...` takes the same options and changes only the ones you pass. Extra
+options: `clear_notify_role` (stop pinging a role) and `emails`, which **replaces** the whole list
+(`emails:none` removes every address). Jobs that were already posted are not posted again after an
+edit.
+
+Limits: 10 watches per channel, 50 per server. Every new job found in an hourly run is posted
+(in messages of up to 10 jobs).
+
+## E-mail alerts
+
+A watch can also e-mail its hourly results, through [Brevo](https://www.brevo.com) (free plan:
+300 e-mails a day).
+
+- One e-mail per address per hourly run, with **all** the new jobs and a link for each. Nothing is
+  sent when there are no new jobs.
+- The e-mail is sent after the Discord post, in the background. A slow or failing e-mail provider
+  never delays or blocks Discord, and the e-mail reuses the jobs already found (no second search).
+  It is best effort: if the bot restarts while an e-mail is being sent, that e-mail is not retried.
+- Only the hourly alerts send e-mail. `/jobs` never does.
+- Addresses are stored in your Postgres database (column `jobbot_watches.emails`).
+
+Setup (values go in the server's `.env` only, never in git):
+
+```
+BREVO_API_KEY=your Brevo API key (SMTP & API -> API Keys)
+BREVO_SENDER_EMAIL=an address you verified in Brevo (Senders, Domains & IPs -> Senders)
+BREVO_SENDER_NAME=Job Alerts
+```
+
+Brevo only sends from a verified sender. A Gmail address can be verified, but mail from it may be
+filtered to spam; an address on your own domain, authenticated in Brevo, is much more reliable.
+Without these two variables the bot works as before and simply does not send e-mail.
 
 ## Database (Prisma Postgres free plan friendly)
 

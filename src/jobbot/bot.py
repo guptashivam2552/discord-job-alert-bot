@@ -9,6 +9,7 @@ from discord.ext import tasks
 
 from .commands import register_commands
 from .config import Settings
+from .emailer import BrevoEmailer
 from .http import HttpClient
 from .poller import Poller
 from .publisher import DiscordPublisher
@@ -30,7 +31,14 @@ class JobBot(discord.Client):
         self.service = service
         self.web = http
         self.tree = app_commands.CommandTree(self)
-        self.poller = Poller(service, store, DiscordPublisher(self, store))
+        self.emailer: BrevoEmailer | None = None
+        if settings.email_enabled:
+            self.emailer = BrevoEmailer(
+                settings.brevo_api_key or "", settings.brevo_sender_email or "", settings.brevo_sender_name
+            )
+        elif settings.brevo_api_key or settings.brevo_sender_email:
+            log.warning("e-mail is off: set both BREVO_API_KEY and BREVO_SENDER_EMAIL")
+        self.poller = Poller(service, store, DiscordPublisher(self, store), self.emailer)
         # At most two on-demand searches at once, so /jobs cannot hammer the job sites.
         self.search_slots = asyncio.Semaphore(2)
         self.last_poll_ok = False
@@ -107,5 +115,9 @@ class JobBot(discord.Client):
         if self._poll_loop.is_running():
             self._poll_loop.cancel()
         await super().close()
+        if self.emailer is not None:
+            # Give a send that is already running a few seconds to finish before the process exits.
+            await self.poller.drain_emails(timeout=10)
+            await self.emailer.close()
         await self.web.close()
         await self.store.close()
