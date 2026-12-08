@@ -17,7 +17,7 @@ def make_client(outcomes):
     client = HttpClient(min_delay=0)
     calls = []
 
-    async def fake_request(url, params, headers):
+    async def fake_request(url, params, headers, **_kwargs):
         calls.append(url)
         outcome = outcomes.pop(0)
         if isinstance(outcome, Exception):

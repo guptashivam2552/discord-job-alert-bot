@@ -84,7 +84,7 @@ class HttpClient:
                 if pause > 0:
                     await asyncio.sleep(pause)
                 try:
-                    return await self._request(url, params, headers)
+                    return await self._request(url, params, headers, method="GET")
                 except BlockedError:
                     if blocked_count >= block_retries:
                         self._blocked_until[host] = time.monotonic() + BLOCK_COOLDOWN_SECONDS
@@ -105,11 +105,74 @@ class HttpClient:
                 attempt += 1
             raise HttpError(url, None, f"giving up: {last_error}")
 
+    async def post_bytes(
+        self,
+        url: str,
+        *,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        delay: float | None = None,
+        retries: int = 2,
+        block_retries: int = 0,
+    ) -> bytes:
+        """Same politeness rules as get_bytes, for JSON POST bodies (Workday CXS)."""
+        host = urlsplit(url).netloc
+        wait_after = self.min_delay if delay is None else delay
+        async with self._locks[host]:
+            now = time.monotonic()
+            if now < self._blocked_until[host]:
+                raise BlockedError(url, 429, f"{host} is cooling down after being blocked")
+            last_error: Exception | None = None
+            attempt = 0
+            blocked_count = 0
+            while attempt <= retries:
+                pause = self._next_ok[host] - time.monotonic()
+                if pause > 0:
+                    await asyncio.sleep(pause)
+                try:
+                    return await self._request(
+                        url, None, headers, method="POST", json_body=json_body
+                    )
+                except BlockedError:
+                    if blocked_count >= block_retries:
+                        self._blocked_until[host] = time.monotonic() + BLOCK_COOLDOWN_SECONDS
+                        raise
+                    blocked_count += 1
+                    backoff = 6.0 * blocked_count
+                    log.info(
+                        "%s answered 429/403, retrying in %.0fs (%d/%d)",
+                        host, backoff, blocked_count, block_retries,
+                    )
+                    await asyncio.sleep(backoff)
+                    continue
+                except (aiohttp.ClientError, asyncio.TimeoutError, HttpError) as exc:
+                    last_error = exc
+                    if isinstance(exc, HttpError) and exc.status and exc.status < 500:
+                        raise
+                    log.warning("POST %s failed (attempt %d): %s", url, attempt + 1, exc)
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                finally:
+                    self._next_ok[host] = time.monotonic() + wait_after
+                attempt += 1
+            raise HttpError(url, None, f"giving up: {last_error}")
+
     async def _request(
-        self, url: str, params: dict[str, Any] | None, headers: dict[str, str] | None
+        self,
+        url: str,
+        params: dict[str, Any] | None,
+        headers: dict[str, str] | None,
+        *,
+        method: str = "GET",
+        json_body: Any = None,
     ) -> bytes:
         session = await self._get_session()
-        async with session.get(url, params=params, headers=headers) as resp:
+        request = session.post if method.upper() == "POST" else session.get
+        kwargs: dict[str, Any] = {"headers": headers}
+        if method.upper() == "POST":
+            kwargs["json"] = json_body if json_body is not None else {}
+        else:
+            kwargs["params"] = params
+        async with request(url, **kwargs) as resp:
             if resp.status in (403, 429):
                 raise BlockedError(url, resp.status, f"HTTP {resp.status}")
             if resp.status >= 400:
@@ -128,6 +191,13 @@ class HttpClient:
 
     async def get_json(self, url: str, **kwargs: Any) -> Any:
         body = await self.get_bytes(url, **kwargs)
+        try:
+            return json.loads(body)
+        except ValueError as exc:
+            raise HttpError(url, None, f"invalid JSON: {exc}") from exc
+
+    async def post_json(self, url: str, *, json_body: Any = None, **kwargs: Any) -> Any:
+        body = await self.post_bytes(url, json_body=json_body, **kwargs)
         try:
             return json.loads(body)
         except ValueError as exc:

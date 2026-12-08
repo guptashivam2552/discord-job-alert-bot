@@ -19,6 +19,8 @@ SOURCE_COLORS = {
     "ashby": 0x6C5CE7,
     "greenhouse": 0x24A47F,
     "lever": 0x2D3436,
+    "smartrecruiters": 0x0F6CBD,
+    "workday": 0xF48024,
 }
 EMBEDS_PER_MESSAGE = 10
 

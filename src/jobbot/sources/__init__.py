@@ -8,15 +8,27 @@ from .company_boards import AshbySource, GreenhouseSource, LeverSource, load_com
 from .instahyre import InstahyreSource
 from .linkedin import LinkedInSource
 from .remote_feeds import HimalayasSource, JobicySource, RemoteOKSource, WeWorkRemotelySource
+from .smartrecruiters import SmartRecruitersSource
+from .workday import WorkdaySource, parse_workday_board
 
 log = logging.getLogger(__name__)
 
-__all__ = ["FeedSource", "JobSource", "SourceError", "build_sources"]
+__all__ = ["FeedSource", "JobSource", "SourceError", "build_sources", "load_companies"]
+
+_BOARD_ATS = frozenset({"ashby", "greenhouse", "lever", "smartrecruiters", "workday"})
 
 
 def build_sources(
-    http: HttpClient, enabled: list[str], companies: dict[str, list[str]]
+    http: HttpClient, enabled: list[str], companies: dict[str, list]
 ) -> list[JobSource]:
+    workday_boards = []
+    for entry in companies.get("workday") or []:
+        board = parse_workday_board(entry)
+        if board is None:
+            log.warning("workday entry skipped (could not parse): %r", entry)
+            continue
+        workday_boards.append(board)
+
     factories = {
         "linkedin": lambda: LinkedInSource(http),
         "instahyre": lambda: InstahyreSource(http),
@@ -27,6 +39,10 @@ def build_sources(
         "ashby": lambda: AshbySource(http, companies.get("ashby", [])),
         "greenhouse": lambda: GreenhouseSource(http, companies.get("greenhouse", [])),
         "lever": lambda: LeverSource(http, companies.get("lever", [])),
+        "smartrecruiters": lambda: SmartRecruitersSource(
+            http, companies.get("smartrecruiters", [])
+        ),
+        "workday": lambda: WorkdaySource(http, workday_boards),
     }
     sources: list[JobSource] = []
     for name in enabled:
@@ -34,8 +50,13 @@ def build_sources(
         if factory is None:
             log.warning("unknown source %r in ENABLED_SOURCES, ignoring", name)
             continue
-        if name in ("ashby", "greenhouse", "lever") and not companies.get(name):
-            log.info("source %s has no companies configured, skipping", name)
-            continue
+        if name in _BOARD_ATS:
+            if name == "workday":
+                if not workday_boards:
+                    log.info("source workday has no companies configured, skipping")
+                    continue
+            elif not companies.get(name):
+                log.info("source %s has no companies configured, skipping", name)
+                continue
         sources.append(factory())
     return sources

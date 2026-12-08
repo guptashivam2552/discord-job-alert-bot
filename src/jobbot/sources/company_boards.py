@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 BOARD_DELAY_SECONDS = 1.0
 
 
-def load_companies(path: str | Path) -> dict[str, list[str]]:
+def load_companies(path: str | Path) -> dict[str, list[Any]]:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -30,10 +30,16 @@ def load_companies(path: str | Path) -> dict[str, list[str]]:
     except ValueError as exc:
         log.error("companies file %s is not valid JSON: %s", path, exc)
         return {}
-    result: dict[str, list[str]] = {}
-    for key in ("ashby", "greenhouse", "lever"):
+    result: dict[str, list[Any]] = {}
+    for key in ("ashby", "greenhouse", "lever", "smartrecruiters"):
         slugs = data.get(key) or []
         result[key] = [str(s).strip() for s in slugs if str(s).strip()]
+    # Workday entries are careers URLs or {tenant, wd, site, label} objects.
+    workday = data.get("workday") or []
+    if isinstance(workday, list):
+        result["workday"] = list(workday)
+    else:
+        result["workday"] = []
     return result
 
 

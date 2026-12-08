@@ -101,13 +101,22 @@ as seen, and never sends e-mail.
 | Himalayas | Public search API (role, country, seniority, newest first) | yes |
 | Jobicy | Public JSON feed (last 7 days) | yes |
 | We Work Remotely | Public RSS | yes |
-| Ashby, Greenhouse, Lever | Company career boards listed in [`companies.json`](companies.json) | yes |
+| Ashby, Greenhouse, Lever, SmartRecruiters | Company career boards listed in [`companies.json`](companies.json) | yes |
+| Workday | Per-company `*.myworkdayjobs.com` careers sites listed in `companies.json` | yes (list dates often relative) |
 
-Ashby, Greenhouse and Lever are not search engines: each company publishes its own openings. There
-is no public "list every company" API, so the bot follows a **curated** list in `companies.json`
-(about 130 boards chosen for India or global-remote software hiring). Edit it freely; a slug is the
-last part of the company's board URL, e.g. `jobs.ashbyhq.com/<slug>`. Unknown slugs are skipped and
-logged. Polling thousands of boards would take hours, so the list is not exhaustive.
+Ashby, Greenhouse, Lever, SmartRecruiters and Workday are not search engines: each company
+publishes its own openings. There is no public "list every company" API, so the bot follows a
+**curated** list in `companies.json`. Edit it freely.
+
+- **Ashby / Greenhouse / Lever / SmartRecruiters:** slug = last part of the board URL
+  (`jobs.ashbyhq.com/<slug>`, `boards.greenhouse.io/<slug>`, `jobs.lever.co/<slug>`,
+  `jobs.smartrecruiters.com/<id>`).
+- **Workday:** full careers URL or `{tenant, wd, site, label}` (e.g.
+  `nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite`). Workday needs POST and may be blocked
+  by Cloudflare from some cloud IPs; failed boards are skipped.
+
+Enable **any combination** of those five board sources (1–5) via `ENABLED_SOURCES` (comma
+separated). The default turns all five on. Unknown slugs / boards are skipped and logged.
 
 Turn a source off by removing its name from `ENABLED_SOURCES`.
 
