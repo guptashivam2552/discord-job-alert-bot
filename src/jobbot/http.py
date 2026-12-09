@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from collections import defaultdict
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,6 +21,23 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 BLOCK_COOLDOWN_SECONDS = 15 * 60
+LINKEDIN_COOLDOWNS = (3600, 7200, 14400, 28800)
+LINKEDIN_FORBIDDEN_COOLDOWN = 86400
+
+
+def is_linkedin(host: str) -> bool:
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
+
+
+def parse_retry_after(value: str | None) -> float:
+    if not value:
+        return 0.0
+    try:
+        if value.strip().isdigit():
+            return float(int(value.strip()))
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0.0
 MAX_BODY_BYTES = 40 * 1024 * 1024
 
 
@@ -33,6 +51,10 @@ class HttpError(Exception):
 class BlockedError(HttpError):
     """The site refused us (403/429) or we are cooling down after that."""
 
+    def __init__(self, url, status, message, retry_after=0.0):
+        super().__init__(url, status, message)
+        self.retry_after = retry_after
+
 
 class HttpClient:
     def __init__(self, *, min_delay: float = 2.0, timeout: float = 30.0) -> None:
@@ -42,6 +64,22 @@ class HttpClient:
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._next_ok: dict[str, float] = defaultdict(float)
         self._blocked_until: dict[str, float] = defaultdict(float)
+        self._block_streak: dict[str, int] = defaultdict(int)
+        self._block_status: dict[str, int] = defaultdict(lambda: 429)
+
+    def _linkedin_block(self, host: str, exc: BlockedError) -> None:
+        self._block_streak[host] += 1
+        streak = self._block_streak[host]
+        cooldown = LINKEDIN_COOLDOWNS[min(streak - 1, 3)]
+        if exc.status == 403:
+            cooldown = max(cooldown, LINKEDIN_FORBIDDEN_COOLDOWN)
+        cooldown = max(cooldown, exc.retry_after)
+        self._blocked_until[host] = time.monotonic() + cooldown
+        self._block_status[host] = exc.status or 429
+        log.warning(
+            "%s HTTP %s: block streak=%d, cooldown=%.0fs, Retry-After=%.0fs",
+            host, exc.status, streak, cooldown, exc.retry_after
+        )
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -75,7 +113,10 @@ class HttpClient:
         async with self._locks[host]:
             now = time.monotonic()
             if now < self._blocked_until[host]:
-                raise BlockedError(url, 429, f"{host} is cooling down after being blocked")
+                raise BlockedError(
+                    url, self._block_status[host],
+                    f"{host} cooling down for {self._blocked_until[host] - now:.0f}s"
+                )
             last_error: Exception | None = None
             attempt = 0
             blocked_count = 0
@@ -85,7 +126,10 @@ class HttpClient:
                     await asyncio.sleep(pause)
                 try:
                     return await self._request(url, params, headers, method="GET")
-                except BlockedError:
+                except BlockedError as exc:
+                    if is_linkedin(host):
+                        self._linkedin_block(host, exc)
+                        raise
                     if blocked_count >= block_retries:
                         self._blocked_until[host] = time.monotonic() + BLOCK_COOLDOWN_SECONDS
                         raise
@@ -121,7 +165,10 @@ class HttpClient:
         async with self._locks[host]:
             now = time.monotonic()
             if now < self._blocked_until[host]:
-                raise BlockedError(url, 429, f"{host} is cooling down after being blocked")
+                raise BlockedError(
+                    url, self._block_status[host],
+                    f"{host} cooling down for {self._blocked_until[host] - now:.0f}s"
+                )
             last_error: Exception | None = None
             attempt = 0
             blocked_count = 0
@@ -133,7 +180,10 @@ class HttpClient:
                     return await self._request(
                         url, None, headers, method="POST", json_body=json_body
                     )
-                except BlockedError:
+                except BlockedError as exc:
+                    if is_linkedin(host):
+                        self._linkedin_block(host, exc)
+                        raise
                     if blocked_count >= block_retries:
                         self._blocked_until[host] = time.monotonic() + BLOCK_COOLDOWN_SECONDS
                         raise
@@ -174,7 +224,10 @@ class HttpClient:
             kwargs["params"] = params
         async with request(url, **kwargs) as resp:
             if resp.status in (403, 429):
-                raise BlockedError(url, resp.status, f"HTTP {resp.status}")
+                raise BlockedError(
+                    url, resp.status, f"HTTP {resp.status}",
+                    retry_after=parse_retry_after(resp.headers.get("Retry-After"))
+                )
             if resp.status >= 400:
                 raise HttpError(url, resp.status, f"HTTP {resp.status}")
             chunks: list[bytes] = []
@@ -184,6 +237,9 @@ class HttpClient:
                 if size > MAX_BODY_BYTES:
                     raise HttpError(url, None, "response too large")
                 chunks.append(chunk)
+            host = urlsplit(url).netloc
+            if is_linkedin(host):
+                self._block_streak[host] = 0
             return b"".join(chunks)
 
     async def get_text(self, url: str, **kwargs: Any) -> str:
