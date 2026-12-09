@@ -114,16 +114,24 @@ def build_param_sets(query: SearchQuery, window: timedelta) -> list[dict[str, st
     sets: list[dict[str, str]] = []
     modes = set(query.workplaces)
     in_place = [m for m in (ONSITE, HYBRID) if m in modes]
+    search_locations = query.locations
+    normalized = {loc.strip().lower() for loc in query.locations}
+
+    if normalized & {"india", "bharat"}:
+        search_locations = ("India",)
+    elif normalized & {"uae", "united arab emirates"}:
+        search_locations = ("United Arab Emirates",)
+
     for role in query.roles:
         if in_place:
-            for place in query.locations:
+            for place in search_locations:
                 params = {**base, "keywords": role}
                 if place.lower() in {"india", "bharat"}:
                     params.update(location="India", geoId=INDIA_GEO_ID)
                 else:
                     params["location"] = place
                 sets.append(params)
-        if REMOTE in modes:
+        if REMOTE in modes and not in_place:
             place = query.locations[0]
             params = {**base, "keywords": f"{role} remote", "location": place}
             if place.lower() in {"india", "bharat"}:
@@ -152,8 +160,8 @@ class LinkedInSource(JobSource):
         blocked: BlockedError | None = None
         for params in build_param_sets(query, window):
             try:
-                # LinkedIn answers a share of guest requests with a random 429, so retry before giving up.
-                html = await self.http.get_text(SEARCH_URL, params=params, block_retries=3)
+                # Respect LinkedIn rate limits: stop on 403/429 without immediate retries.
+                html = await self.http.get_text(SEARCH_URL, params=params, delay=5.0, block_retries=0)
             except BlockedError as exc:
                 blocked = exc
                 break
@@ -174,7 +182,7 @@ class LinkedInSource(JobSource):
             return job
         try:
             html = await self.http.get_text(
-                DETAIL_URL.format(job_id=job.job_id), block_retries=2
+                DETAIL_URL.format(job_id=job.job_id), delay=5.0, block_retries=0
             )
         except (BlockedError, HttpError) as exc:
             log.info("linkedin: could not enrich %s (%s); posting without years", job.job_id, exc)

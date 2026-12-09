@@ -7,7 +7,7 @@ services:
     environment:
       COMPANIES_FILE: /app/companies.json
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     # Uncomment to edit the followed companies without rebuilding the image:
     # volumes:
     #   - ./companies.json:/app/companies.json:ro

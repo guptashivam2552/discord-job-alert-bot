@@ -273,7 +273,12 @@ class HimalayasSource(JobSource):
         return _wants_remote(query)
 
     async def fetch(self, query: SearchQuery, window: timedelta) -> list[Job]:
-        countries = ["IN"] if is_india(query.locations) else list(query.locations[:2])
+        if is_india(query.locations):
+            countries = ["IN"]
+        elif any(loc.strip().lower() in {"uae", "united arab emirates", "dubai", "abu dhabi", "ae"} for loc in query.locations):
+            countries = ["AE"]
+        else:
+            countries = list(query.locations[:2])
         seniority = seniority_for_range(query.yoe_min, query.yoe_max)
         found: dict[str, Job] = {}
         for role in query.roles[:3]:
