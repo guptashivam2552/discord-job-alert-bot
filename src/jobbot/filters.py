@@ -373,7 +373,18 @@ def matches(
 ) -> bool:
     """True when the job fits the query. Undated jobs are not filtered by time."""
     if window is not None and job.posted_at is not None:
-        if job.posted_at < now - window:
+        cutoff = now - window
+
+        if (
+            job.source == "workday"
+            and job.posted_at.hour == 0
+            and job.posted_at.minute == 0
+            and job.posted_at.second == 0
+            and job.posted_at.microsecond == 0
+        ):
+            if job.posted_at.date() < cutoff.date():
+                return False
+        elif job.posted_at < cutoff:
             return False
     if not any(role_matches(role, job.title) for role in query.roles):
         return False
