@@ -133,12 +133,39 @@ class JobService:
             result.attempted.add(source.name)
             if isinstance(outcome, SourceError):
                 result.errors[source.name] = outcome
-                continue
-            result.ok_sources.add(source.name)
+                jobs = outcome.jobs
+            else:
+                result.ok_sources.add(source.name)
+                jobs = outcome
+
             window = window_for(source)
-            for job in outcome:
+            matched = 0
+            duplicates = 0
+
+            for job in jobs:
                 if matches(job, query, now=now, window=window):
+                    matched += 1
+                    if job.dedupe_key in collected:
+                        duplicates += 1
                     collected.setdefault(job.dedupe_key, job)
+
+            status = "SUCCESS"
+            if isinstance(outcome, SourceError):
+                status = (
+                    "PARTIAL" if outcome.partial else
+                    "COOLDOWN" if outcome.cooldown else
+                    "BLOCKED" if outcome.blocked else "FAILED"
+                )
+
+            log.info(
+                "search_stats source=%s locations=%s status=%s "
+                "lookback=%dm fetched=%d matched=%d filtered=%d "
+                "duplicates=%d retained=%d",
+                source.name, query.locations, status,
+                int(window.total_seconds() / 60),
+                len(jobs), matched, len(jobs) - matched,
+                duplicates, matched - duplicates,
+            )
         result.jobs = sort_jobs(list(collected.values()))
         return result
 

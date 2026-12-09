@@ -56,6 +56,10 @@ class BlockedError(HttpError):
         self.retry_after = retry_after
 
 
+class CooldownError(BlockedError):
+    """Request skipped because the host is cooling down."""
+
+
 class HttpClient:
     def __init__(self, *, min_delay: float = 2.0, timeout: float = 30.0) -> None:
         self.min_delay = min_delay
@@ -113,7 +117,7 @@ class HttpClient:
         async with self._locks[host]:
             now = time.monotonic()
             if now < self._blocked_until[host]:
-                raise BlockedError(
+                raise CooldownError(
                     url, self._block_status[host],
                     f"{host} cooling down for {self._blocked_until[host] - now:.0f}s"
                 )
@@ -165,7 +169,7 @@ class HttpClient:
         async with self._locks[host]:
             now = time.monotonic()
             if now < self._blocked_until[host]:
-                raise BlockedError(
+                raise CooldownError(
                     url, self._block_status[host],
                     f"{host} cooling down for {self._blocked_until[host] - now:.0f}s"
                 )

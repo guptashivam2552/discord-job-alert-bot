@@ -153,7 +153,15 @@ class Poller:
             collect_memo[memo_key] = collected
         attempted |= collected.attempted
         for name, err in collected.errors.items():
-            failed[name] = str(err)
+            if err.cooldown and not err.partial:
+                log.info(
+                    "watch %s: %s skipped during cooldown",
+                    watch.id, name
+                )
+                if name not in failed:
+                    failed[name] = str(err)
+            else:
+                failed[name] = str(err)
 
         scope = watch.seen_scope
         # A company watch keeps only jobs from its companies. Channel watches keep everything.
@@ -183,6 +191,19 @@ class Poller:
             for j in candidates
             if j.source not in baselined_sources and not self.store.is_seen(scope, j.uid)
         ]
+        log.info(
+            "watch_stats watch=%s locations=%s collected=%d "
+            "candidates=%d baselined=%d already_seen=%d fresh=%d",
+            watch.id, watch.query.locations, len(collected.jobs),
+            len(candidates), len(baseline_uids),
+            sum(
+                1 for j in candidates
+                if j.source not in baselined_sources
+                and self.store.is_seen(scope, j.uid)
+            ),
+            len(fresh),
+        )
+
         if not fresh:
             return budget
 
@@ -193,6 +214,14 @@ class Poller:
         budget = max(0, budget - min(needing, budget))
         accepted = sort_jobs(enriched.accepted)
         decided = [j.uid for j in accepted] + [j.uid for j in enriched.rejected]
+
+        log.info(
+            "enrich_stats watch=%s locations=%s fresh=%d "
+            "accepted=%d rejected=%d deferred=%d budget_remaining=%d",
+            watch.id, watch.query.locations, len(fresh),
+            len(accepted), len(enriched.rejected),
+            len(enriched.deferred), budget,
+        )
 
         if not accepted:
             await self.store.mark_seen(scope, decided)
@@ -212,6 +241,10 @@ class Poller:
                     log.warning("could not deliver jobs for watch %s; will retry next run", watch.id)
                     return budget
                 report.posted += len(to_post)
+                log.info(
+                    "delivery_stats watch=%s locations=%s posted=%d",
+                    watch.id, watch.query.locations, len(to_post)
+                )
 
         await self.store.mark_seen(scope, decided)
         if wants_discord and watch.is_company_watch and to_post:
@@ -233,6 +266,8 @@ class Poller:
         for name in attempted:
             status = self.store.status(name)
             if name in failed:
+                if failed[name].startswith(f"{name}: COOLDOWN:"):
+                    continue
                 status.consecutive_failures += 1
                 status.last_error = failed[name][:300]
                 status.last_error_at = now

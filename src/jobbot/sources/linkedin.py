@@ -9,10 +9,10 @@ from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 
 from ..filters import parse_experience
-from ..http import BlockedError, HttpClient, HttpError
+from ..http import BlockedError, CooldownError, HttpClient, HttpError
 from ..models import HYBRID, ONSITE, REMOTE, Job, SearchQuery
 from ..util import clean, parse_relative_time, utcnow
-from .base import JobSource
+from .base import JobSource, SourceError
 
 log = logging.getLogger(__name__)
 
@@ -157,20 +157,50 @@ class LinkedInSource(JobSource):
     async def fetch(self, query: SearchQuery, window: timedelta) -> list[Job]:
         jobs: dict[str, Job] = {}
         now = utcnow()
-        blocked: BlockedError | None = None
-        for params in build_param_sets(query, window):
+        params_list = build_param_sets(query, window)
+        completed = 0
+
+        for params in params_list:
             try:
-                # Respect LinkedIn rate limits: stop on 403/429 without immediate retries.
-                html = await self.http.get_text(SEARCH_URL, params=params, delay=5.0, block_retries=0)
-            except BlockedError as exc:
-                blocked = exc
-                break
+                html = await self.http.get_text(
+                    SEARCH_URL, params=params,
+                    delay=5.0, block_retries=0
+                )
+            except HttpError as exc:
+                cooldown = isinstance(exc, CooldownError)
+                blocked = isinstance(exc, BlockedError) and not cooldown
+                partial = completed > 0
+
+                status = (
+                    "PARTIAL" if partial else
+                    "COOLDOWN" if cooldown else
+                    "BLOCKED" if blocked else "FAILED"
+                )
+
+                log.warning(
+                    "linkedin: %s, locations=%s, searches=%d/%d, jobs=%d",
+                    status, query.locations, completed,
+                    len(params_list), len(jobs)
+                )
+
+                raise SourceError(
+                    self.name,
+                    f"{status}: {completed}/{len(params_list)} searches completed; {exc}",
+                    blocked=blocked,
+                    cooldown=cooldown,
+                    partial=partial,
+                    jobs=list(jobs.values()),
+                ) from exc
+
             for job in parse_search_html(html, now):
                 jobs.setdefault(job.job_id, job)
-        if blocked and not jobs:
-            raise blocked
-        if blocked:
-            log.warning("linkedin: blocked part-way, using %d jobs from earlier requests", len(jobs))
+
+            completed += 1
+
+        log.info(
+            "linkedin: SUCCESS, locations=%s, searches=%d/%d, jobs=%d",
+            query.locations, completed, len(params_list), len(jobs)
+        )
         return list(jobs.values())
 
     async def enrich(self, job: Job) -> Job | None:
