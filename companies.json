@@ -67,7 +67,16 @@
     "webflow",
     "workos",
     "writer",
-    "zapier"
+    "zapier",
+    "aspora",
+    "Easygenerator",
+    "freehand",
+    "weave",
+    "surveymonkey",
+    "leantech",
+    "ziina",
+    "TaptapSend",
+    "lndmrk"
   ],
   "greenhouse": [
     "6sense",
@@ -146,7 +155,18 @@
     "yipitdata",
     "yugabyte",
     "zenoti",
-    "zscaler"
+    "zscaler",
+    "razorpaysoftwareprivatelimited",
+    "tamara",
+    "careem",
+    "deliveroo",
+    "geotab",
+    "decimainternational",
+    "OpenFX",
+    "tide",
+    "oportun",
+    "agoda",
+    "tripadvisor"
   ],
   "lever": [
     "aeva",
@@ -175,12 +195,20 @@
     "spreetail",
     "toptal",
     "walkme",
-    "zeta"
+    "zeta",
+    "cin7",
+    "dozee",
+    "drivetrain",
+    "jumpcloud",
+    "emburse"
   ],
   "smartrecruiters": [
     "aristanetworks",
     "glean",
-    "Zomato1"
+    "Zomato1",
+    "DeliveryHero",
+    "ServiceNow",
+    "Freshworks"
   ],
   "workday": [
     {
@@ -198,6 +226,10 @@
     {
       "url": "https://walmart.wd504.myworkdayjobs.com/WalmartExternal",
       "label": "Walmart Global Tech"
+    },
+    {
+      "url": "https://amadeus.wd502.myworkdayjobs.com/jobs",
+      "label": "Amadeus"
     }
   ]
 }
