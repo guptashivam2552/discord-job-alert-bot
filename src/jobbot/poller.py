@@ -241,6 +241,25 @@ class Poller:
                     log.warning("could not deliver jobs for watch %s; will retry next run", watch.id)
                     return budget
                 report.posted += len(to_post)
+
+                delivered_at = utcnow()
+                for job in to_post:
+                    if job.source != "linkedin":
+                        continue
+
+                    age_minutes = (
+                        max(0, int(
+                            (delivered_at - job.posted_at).total_seconds() / 60
+                        ))
+                        if job.posted_at is not None else None
+                    )
+
+                    log.info(
+                        "freshness_stats source=linkedin watch=%s "
+                        "job_id=%s age_minutes=%s",
+                        watch.id, job.job_id,
+                        age_minutes if age_minutes is not None else "unknown",
+                    )
                 log.info(
                     "delivery_stats watch=%s locations=%s posted=%d",
                     watch.id, watch.query.locations, len(to_post)

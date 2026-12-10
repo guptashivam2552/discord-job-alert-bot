@@ -65,7 +65,7 @@ def parse_search_html(html: str, now: datetime) -> list[Job]:
                 remote=True if "remote" in low else None,
                 yoe_min=exp[0] if exp else None,
                 yoe_max=exp[1] if exp else None,
-                needs_detail=exp is None,
+                needs_detail=False,
             )
         )
     return jobs
