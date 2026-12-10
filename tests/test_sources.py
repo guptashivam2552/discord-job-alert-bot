@@ -44,7 +44,7 @@ def test_linkedin_card_parsing():
     assert jobs[1].posted_at == NOW - timedelta(hours=3)
     assert jobs[1].remote is True  # "(Remote)" in the title
     assert jobs[2].posted_at is None
-    assert all(j.needs_detail and j.yoe_min is None for j in jobs)
+    assert all(not j.needs_detail and j.yoe_min is None for j in jobs)
 
 
 def test_linkedin_last_hour_window_uses_f_tpr():
@@ -60,7 +60,7 @@ def test_linkedin_longer_window_and_remote_query():
     query = build_query("software engineer", 3, 10, "India or remote", "both")
     params = build_param_sets(query, timedelta(hours=24))
     assert params[0]["f_TPR"] == "r86400"
-    assert any(p["keywords"].endswith(" remote") for p in params)
+    assert [p["keywords"] for p in params] == ["software engineer"]
     assert len({tuple(sorted(p.items())) for p in params}) == len(params)
 
 
@@ -299,14 +299,20 @@ def test_linkedin_keeps_partial_results_when_blocked_part_way():
 
         async def get_text(self, url, **kwargs):
             FakeHttp.calls += 1
-            assert kwargs.get("block_retries", 0) >= 1  # LinkedIn must ask for retries
+            assert kwargs["block_retries"] == 0  # Respect rate limits
             if FakeHttp.calls > 1:
                 raise BlockedError(url, 429, "HTTP 429")
             return html
 
-    query = build_query("software engineer", 3, 10, "India or remote", "both")
-    jobs = run(LinkedInSource(FakeHttp()).fetch(query, timedelta(hours=1)))
-    assert len(jobs) == 3 and FakeHttp.calls == 2  # stopped at the block, kept the first page
+    import pytest
+    from jobbot.sources.base import SourceError
+    from jobbot.models import SearchQuery
+
+    query = SearchQuery(roles=("software engineer", "product manager"), locations=("India",))
+    with pytest.raises(SourceError) as caught:
+        run(LinkedInSource(FakeHttp()).fetch(query, timedelta(hours=1)))
+    assert caught.value.partial and caught.value.blocked
+    assert len(caught.value.jobs) == 3 and FakeHttp.calls == 2
 
 
 def test_linkedin_all_blocked_raises():
@@ -320,8 +326,11 @@ def test_linkedin_all_blocked_raises():
             raise BlockedError(url, 429, "HTTP 429")
 
     query = build_query("software engineer", 3, 10, "India", "onsite")
-    with pytest.raises(BlockedError):
+    from jobbot.sources.base import SourceError
+    with pytest.raises(SourceError) as caught:
         run(LinkedInSource(FakeHttp()).fetch(query, timedelta(hours=1)))
+    assert caught.value.blocked and not caught.value.partial
+    assert not caught.value.jobs
 
 
 # --------------------------------------------------- work type: LinkedIn / Ashby / Lever
@@ -339,8 +348,8 @@ def test_linkedin_requests_per_work_type_preset():
     assert keywords("onsite") == ["software engineer"]
     assert keywords("onsite+hybrid") == ["software engineer"]
     assert keywords("remote") == ["software engineer remote"]
-    assert keywords("any") == ["software engineer", "software engineer remote"]
-    assert keywords("hybrid+remote") == ["software engineer", "software engineer remote"]
+    assert keywords("any") == ["software engineer"]
+    assert keywords("hybrid+remote") == ["software engineer"]
 
 
 def test_linkedin_jobs_never_get_a_made_up_work_type():
@@ -380,7 +389,7 @@ def test_linkedin_enrich_fills_years_from_detail_page():
     class FakeHttp:
         async def get_text(self, url, **kwargs):
             assert "jobPosting/4497641426" in url
-            assert kwargs.get("block_retries", 0) >= 1
+            assert kwargs["block_retries"] == 0
             return detail
 
     enriched = run(LinkedInSource(FakeHttp()).enrich(job))
@@ -417,3 +426,15 @@ def test_greenhouse_reads_years_from_title():
     }
     job = parse_greenhouse("acme", payload)[0]
     assert (job.yoe_min, job.yoe_max) == (3.0, 5.0)
+
+
+def test_linkedin_parsed_jobs_skip_detail_requests():
+    class NoHttp:
+        async def get_text(self, *args, **kwargs):
+            raise AssertionError("Unexpected detail request")
+
+    jobs = parse_search_html((FIXTURES / "linkedin_search.html").read_text(encoding="utf-8"), NOW)
+    source = LinkedInSource(NoHttp())
+    for job in jobs:
+        assert not job.needs_detail
+        assert run(source.enrich(job)) == job
