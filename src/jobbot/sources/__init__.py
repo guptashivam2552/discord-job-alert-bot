@@ -6,6 +6,7 @@ from ..http import HttpClient
 from .base import FeedSource, JobSource, SourceError
 from .company_boards import AshbySource, GreenhouseSource, LeverSource, load_companies
 from .amazon import AmazonSource
+from .weekday import WeekdaySource
 from .instahyre import InstahyreSource
 from .linkedin import LinkedInSource
 from .remote_feeds import HimalayasSource, JobicySource, RemoteOKSource, WeWorkRemotelySource
@@ -32,6 +33,7 @@ def build_sources(
 
     factories = {
         "amazon": lambda: AmazonSource(http),
+        "weekday": lambda: WeekdaySource(http),
         "linkedin": lambda: LinkedInSource(http),
         "instahyre": lambda: InstahyreSource(http),
         "remoteok": lambda: RemoteOKSource(http),
