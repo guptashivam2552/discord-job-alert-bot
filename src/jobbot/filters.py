@@ -376,7 +376,7 @@ def matches(
         cutoff = now - window
 
         if (
-            job.source in {"workday", "amazon"}
+            job.source in {"workday", "amazon", "weekday"}
             and job.posted_at.hour == 0
             and job.posted_at.minute == 0
             and job.posted_at.second == 0
